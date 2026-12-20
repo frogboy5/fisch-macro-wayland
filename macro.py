@@ -633,40 +633,79 @@ def fish(args, cfg):
         rec.stop()
 
 
+HELP_TOP = """\
+Fisch auto-fisher: casts, shakes and reels for you.
+
+commands:
+  (none) / run   start fishing
+  setup          pick the reel bar area (screen freezes while you drag)
+  test-click     hold left click on Roblox for 1s, to check clicks work
+  listen         show live bell / boom detection from the game audio
+  isolate        macro gets its own input seat, game muted for you
+  unisolate      undo isolate (or press Super+Shift+C)
+  record         record screen + audio for --seconds, for troubleshooting
+"""
+
+HELP_BOTTOM = """\
+examples:
+  ./macro.py                        fish normally
+  ./macro.py --jingle               fish with the Jingle Star Rod bell
+  ./macro.py --cast-delay 1.5       wait longer after each catch
+  ./macro.py isolate                then fish while using your PC
+
+times are in seconds; [default] is shown in brackets.
+"""
+
+
 def main():
-    p = argparse.ArgumentParser(description="Fisch auto-fisher.")
-    p.add_argument("command", nargs="?", default="run", choices=["run", "setup", "listen", "test-click", "isolate", "unisolate", "record"])
-    p.add_argument("--source", help="listen: audio source or a .wav file to test with")
-    p.add_argument("--seconds", type=float, default=60, help="record: how long (default 60)")
-    p.add_argument("--record", action="store_true",
-                   help="record screen, audio and an event log while the macro plays")
-    p.add_argument("--no-shake", action="store_true", help="don't auto-shake after casting")
-    p.add_argument("--shake-start", type=float, default=0.25,
-                   help="wait this long after casting before the first Enter (default 0.25)")
-    p.add_argument("--shake-every", type=float, default=0.1,
-                   help="seconds between Enter presses while shaking (default 0.1)")
-    p.add_argument("--shake-time", type=float, default=15,
-                   help="stop shaking after this long with no reel (default 15)")
-    p.add_argument("--no-cast", action="store_true", help="don't auto-cast")
-    p.add_argument("-jingle", "--jingle", action="store_true",
-                   help="ring the Jingle Star Rod bell while reeling (steady presses + listens for the jingle)")
-    p.add_argument("--start-delay", type=float, default=3, help="seconds before first cast")
-    p.add_argument("--cast-min", type=float, default=0.7, help="shortest cast hold (default 0.7)")
-    p.add_argument("--cast-max", type=float, default=1.4, help="longest cast hold (default 1.4)")
-    p.add_argument("--cast-delay", type=float, default=0.5,
-                   help="seconds after a reel ends before casting again (default 0.5)")
-    p.add_argument("--recast-after", type=float, default=20,
-                   help="cast again if no reel shows up for this long (default 20)")
-    p.add_argument("--end-after", type=float, default=1.5,
-                   help="reel counts as over after the bar is gone this long (default 1.5)")
-    p.add_argument("--lead", type=float, default=0.3,
-                   help="seconds ahead to predict the bar (default 0.3). "
-                        "Raise if it overshoots the fish, lower if it reacts late.")
-    p.add_argument("--fish-tolerance", type=int, default=25, help="fish line color match (default 25)")
-    p.add_argument("--bell-level", type=float, default=80,
-                   help="listen/record: how loud the bell pitch must be to count (default 80)")
-    p.add_argument("--gain", type=float, default=1.5,
-                   help="how hard to steer the bar toward the fish (default 1.5)")
+    p = argparse.ArgumentParser(
+        prog="./macro.py", usage="%(prog)s [command] [options]",
+        description=HELP_TOP, epilog=HELP_BOTTOM,
+        formatter_class=lambda prog: argparse.RawDescriptionHelpFormatter(
+            prog, max_help_position=30, width=90))
+    p.add_argument("command", nargs="?", default="run", help=argparse.SUPPRESS,
+                   choices=["run", "setup", "listen", "test-click", "isolate", "unisolate", "record"])
+
+    g = p.add_argument_group("modes")
+    g.add_argument("-jingle", "--jingle", action="store_true",
+                   help="ring the Jingle Star Rod bell while reeling")
+    g.add_argument("--no-cast", action="store_true", help="don't auto-cast")
+    g.add_argument("--no-shake", action="store_true", help="don't auto-shake")
+    g.add_argument("--record", action="store_true", help="record screen, audio and events while fishing")
+
+    g = p.add_argument_group("casting")
+    g.add_argument("--cast-min", type=float, default=0.7, metavar="SEC", help="shortest cast hold [0.7]")
+    g.add_argument("--cast-max", type=float, default=1.4, metavar="SEC", help="longest cast hold [1.4]")
+    g.add_argument("--cast-delay", type=float, default=0.5, metavar="SEC",
+                   help="wait after a catch before casting [0.5]")
+    g.add_argument("--recast-after", type=float, default=20, metavar="SEC",
+                   help="cast again if no bite for this long [20]")
+    g.add_argument("--start-delay", type=float, default=3, metavar="SEC",
+                   help="wait before the first cast [3]")
+
+    g = p.add_argument_group("shaking")
+    g.add_argument("--shake-start", type=float, default=0.25, metavar="SEC",
+                   help="wait after casting before pressing Enter [0.25]")
+    g.add_argument("--shake-every", type=float, default=0.1, metavar="SEC",
+                   help="time between Enter presses [0.1]")
+    g.add_argument("--shake-time", type=float, default=15, metavar="SEC",
+                   help="give up shaking after this long [15]")
+
+    g = p.add_argument_group("reeling")
+    g.add_argument("--lead", type=float, default=0.3, metavar="SEC",
+                   help="predict the bar this far ahead [0.3]; raise if it overshoots")
+    g.add_argument("--gain", type=float, default=1.5, metavar="N",
+                   help="steering strength in jingle mode [1.5]")
+    g.add_argument("--end-after", type=float, default=1.5, metavar="SEC",
+                   help="bar gone this long = reel over [1.5]")
+    g.add_argument("--fish-tolerance", type=int, default=25, metavar="N",
+                   help="fish line color match [25]")
+
+    g = p.add_argument_group("audio / tools")
+    g.add_argument("--bell-level", type=float, default=80, metavar="N",
+                   help="how loud the bell must be to count [80]")
+    g.add_argument("--source", metavar="SRC", help="listen: audio source or .wav file")
+    g.add_argument("--seconds", type=float, default=60, metavar="SEC", help="record: how long [60]")
     args = p.parse_args()
 
     if args.command == "record":
