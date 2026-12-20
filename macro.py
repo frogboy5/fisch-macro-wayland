@@ -4,6 +4,7 @@ import io
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import threading
@@ -85,29 +86,27 @@ Gtk.main()
 
 def select_frozen(r):
     cx, cy = r["x"] + r["width"] // 2, r["y"] + r["height"] // 2
-    outs = json.loads(run(["swaymsg", "-t", "get_outputs", "-r"]))
-    o = next(o for o in outs if o.get("active")
-             and o["rect"]["x"] <= cx < o["rect"]["x"] + o["rect"]["width"]
-             and o["rect"]["y"] <= cy < o["rect"]["y"] + o["rect"]["height"])
-    rect = o["rect"]
+    o = next(o for o in outputs()
+             if o["x"] <= cx < o["x"] + o["width"] and o["y"] <= cy < o["y"] + o["height"])
     shot = Path("/tmp") / f"fisch-freeze-{os.getpid()}.png"
     subprocess.run(["grim", "-o", o["name"], str(shot)], check=True)
-    sway(f"focus output {o['name']}")
+    focus_output(o["name"])
     try:
-        proc = subprocess.Popen([sys.executable, "-c", SELECTOR, str(shot), str(rect["x"]),
-                                 str(rect["y"]), str(rect["width"]), str(rect["height"])],
+        proc = subprocess.Popen([sys.executable, "-c", SELECTOR, str(shot), str(o["x"]),
+                                 str(o["y"]), str(o["width"]), str(o["height"])],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        for _ in range(20):
-            time.sleep(0.1)
-            if '"fisch-freeze"' in run(["swaymsg", "-t", "get_tree"]).decode():
-                sway(f'[title="^fisch-freeze$"] fullscreen disable, '
-                     f'move container to output {o["name"]}, focus, fullscreen enable')
-                break
+        if compositor() == "sway":
+            for _ in range(20):
+                time.sleep(0.1)
+                if '"fisch-freeze"' in run(["swaymsg", "-t", "get_tree"]).decode():
+                    sway(f'[title="^fisch-freeze$"] fullscreen disable, '
+                         f'move container to output {o["name"]}, focus, fullscreen enable')
+                    break
         stdout, stderr = proc.communicate()
         out = subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
     finally:
         shot.unlink(missing_ok=True)
-        sway('[app_id="org.vinegarhq.Sober"] focus')
+        focus_sober()
     if out.returncode != 0 or not out.stdout.strip():
         raise subprocess.CalledProcessError(out.returncode, "selector", out.stderr)
     return out.stdout.strip()
@@ -195,6 +194,8 @@ def unload_audio():
 
 
 def isolate_on():
+    if compositor() != "sway":
+        sys.exit("Isolate mode needs Sway (it uses Sway's multi-seat support).")
     unload_audio()
     sway("reload")
     time.sleep(1.5)
@@ -216,24 +217,91 @@ def move_sober_audio(sink):
 
 
 def isolate_off():
-    sway("reload")
+    if compositor() == "sway":
+        sway("reload")
     unload_audio()
     print("Back to normal: one seat, normal audio.")
+
+
+SOBER = "org.vinegarhq.Sober"
+
+
+def compositor():
+    if os.environ.get("SWAYSOCK"):
+        return "sway"
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return "hyprland"
+    sys.exit("Unsupported desktop: this macro supports Sway and Hyprland (Wayland).")
 
 
 def sway(cmd):
     return subprocess.run(["swaymsg", cmd], capture_output=True, text=True)
 
 
-def sober_rect():
-    tree = json.loads(run(["swaymsg", "-t", "get_tree", "-r"]))
-    stack = [tree]
+def hypr(*args):
+    return subprocess.run(["hyprctl", *args], capture_output=True, text=True)
+
+
+def hypr_json(what):
+    return json.loads(hypr("-j", what).stdout or "null")
+
+
+def sway_sober_node():
+    stack = [json.loads(run(["swaymsg", "-t", "get_tree", "-r"]))]
     while stack:
         n = stack.pop()
-        if n.get("app_id") == "org.vinegarhq.Sober":
-            return n["rect"]
+        if n.get("app_id") == SOBER:
+            return n
         stack += n.get("nodes", []) + n.get("floating_nodes", [])
     return None
+
+
+def sober_rect():
+    if compositor() == "sway":
+        n = sway_sober_node()
+        return n["rect"] if n else None
+    for c in hypr_json("clients") or []:
+        if c.get("class") == SOBER:
+            return {"x": c["at"][0], "y": c["at"][1], "width": c["size"][0], "height": c["size"][1]}
+    return None
+
+
+def outputs():
+    if compositor() == "sway":
+        return [{"name": o["name"], **o["rect"]}
+                for o in json.loads(run(["swaymsg", "-t", "get_outputs", "-r"])) if o.get("active")]
+    return [{"name": m["name"], "x": m["x"], "y": m["y"],
+             "width": round(m["width"] / m.get("scale", 1)),
+             "height": round(m["height"] / m.get("scale", 1))}
+            for m in hypr_json("monitors") or []]
+
+
+def focus_output(name):
+    if compositor() == "sway":
+        sway(f"focus output {name}")
+    else:
+        hypr("dispatch", "focusmonitor", name)
+
+
+def focus_sober():
+    if compositor() == "sway":
+        sway(f'[app_id="{SOBER}"] focus')
+    else:
+        hypr("dispatch", "focuswindow", f"class:^({re.escape(SOBER)})$")
+
+
+def cursor_to(x, y):
+    if compositor() == "sway":
+        sway(f"seat {macro_seat()} cursor set {x} {y}")
+    else:
+        hypr("dispatch", "movecursor", str(x), str(y))
+
+
+def mouse_button(down):
+    if compositor() == "sway":
+        sway(f"seat {macro_seat()} cursor {'press' if down else 'release'} button1")
+    else:
+        subprocess.run(["ydotool", "click", "0x40" if down else "0x80"], capture_output=True)
 
 
 _aim = {"xy": None, "checked": 0.0}
@@ -246,24 +314,19 @@ def aim_at_game():
         if r:
             _aim["xy"] = (r["x"] + r["width"] // 2, r["y"] + r["height"] // 2)
     if _aim["xy"]:
-        sway(f"seat {macro_seat()} cursor set {_aim['xy'][0]} {_aim['xy'][1]}")
+        cursor_to(*_aim["xy"])
 
 
 KEY_ENTER = 28
 
 
 def sober_has_focus():
-    seat = macro_seat()
-    tree = json.loads(run(["swaymsg", "-t", "get_tree", "-r"]))
-    stack, sober_id = [tree], None
-    while stack:
-        n = stack.pop()
-        if n.get("app_id") == "org.vinegarhq.Sober":
-            sober_id = n["id"]
-        stack += n.get("nodes", []) + n.get("floating_nodes", [])
+    if compositor() == "hyprland":
+        return (hypr_json("activewindow") or {}).get("class") == SOBER
+    n = sway_sober_node()
     seats = json.loads(run(["swaymsg", "-t", "get_seats", "-r"]))
-    return sober_id is not None and any(s["name"] == seat and s.get("focus") == sober_id
-                                        for s in seats)
+    return n is not None and any(s["name"] == macro_seat() and s.get("focus") == n["id"]
+                                 for s in seats)
 
 
 _warned = {"focus": 0.0}
@@ -300,9 +363,9 @@ class Mouse:
 
     def _send(self, code):
         if code in ("0x40", "0xC0"):
-            sway(f"seat {macro_seat()} cursor press button1")
+            mouse_button(True)
         if code in ("0x80", "0xC0"):
-            sway(f"seat {macro_seat()} cursor release button1")
+            mouse_button(False)
 
     def set(self, down):
         with self.lock:
@@ -640,8 +703,8 @@ commands:
   (none) / run   start fishing
   setup          pick the reel bar area (screen freezes while you drag)
   test-click     hold left click on Roblox for 1s, to check clicks work
-  listen         show live bell / boom detection from the game audio
-  isolate        macro gets its own input seat, game muted for you
+  listen         show live rod-sound detection from the game audio
+  isolate        macro gets its own input seat, game muted for you (Sway)
   unisolate      undo isolate (or press Super+Shift+C)
   record         record screen + audio for --seconds, for troubleshooting
 """
