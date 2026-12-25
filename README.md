@@ -67,6 +67,7 @@ Rod abilities that use sound (like the Jingle Star Rod) listen to your computer'
 | `ydotool` + `ydotoold` | key presses (and clicks on Hyprland) |
 | `parec` (PipeWire/PulseAudio) | game audio, for rod abilities |
 | Python 3 with `numpy`, `Pillow`, GTK3 (`python-gobject`) | image processing and the setup window |
+| `gtk-layer-shell` (recommended) | lets the frozen setup picture sit on top without moving Roblox |
 
 On Arch Linux:
 

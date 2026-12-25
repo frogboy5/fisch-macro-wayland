@@ -39,6 +39,12 @@ SELECTOR = r"""
 import sys, gi
 gi.require_version("Gtk", "3.0"); gi.require_version("Gdk", "3.0")
 from gi.repository import Gtk, Gdk, GdkPixbuf
+try:
+    gi.require_version("GtkLayerShell", "0.1")
+    from gi.repository import GtkLayerShell as Layer
+    overlay = Layer.is_supported()
+except (ImportError, ValueError):
+    overlay = False
 shot, ox, oy, ow, oh = sys.argv[1], *map(int, sys.argv[2:6])
 pix = GdkPixbuf.Pixbuf.new_from_file(shot).scale_simple(ow, oh, GdkPixbuf.InterpType.BILINEAR)
 win = Gtk.Window(title="fisch-freeze")
@@ -70,15 +76,27 @@ area.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_M
 area.connect("draw", draw); area.connect("button-press-event", press)
 area.connect("motion-notify-event", motion); area.connect("button-release-event", release)
 win.connect("key-press-event", key); win.connect("destroy", lambda *_: sys.exit(1))
-win.show_all()
 disp = win.get_display()
 mon = next((i for i in range(disp.get_n_monitors())
             if (disp.get_monitor(i).get_geometry().x, disp.get_monitor(i).get_geometry().y) == (ox, oy)),
            None)
-if mon is not None:
-    win.fullscreen_on_monitor(win.get_screen(), mon)
-else:
-    win.fullscreen()
+if overlay:
+    # Sits on top of everything, so the game is never resized or moved.
+    Layer.init_for_window(win)
+    Layer.set_namespace(win, "fisch-freeze")
+    Layer.set_layer(win, Layer.Layer.OVERLAY)
+    for edge in (Layer.Edge.TOP, Layer.Edge.BOTTOM, Layer.Edge.LEFT, Layer.Edge.RIGHT):
+        Layer.set_anchor(win, edge, True)
+    Layer.set_exclusive_zone(win, -1)
+    Layer.set_keyboard_mode(win, Layer.KeyboardMode.EXCLUSIVE)
+    if mon is not None:
+        Layer.set_monitor(win, disp.get_monitor(mon))
+win.show_all()
+if not overlay:
+    if mon is not None:
+        win.fullscreen_on_monitor(win.get_screen(), mon)
+    else:
+        win.fullscreen()
 win.get_window().set_cursor(Gdk.Cursor.new_from_name(win.get_display(), "crosshair"))
 Gtk.main()
 """
@@ -91,6 +109,7 @@ def select_frozen(r):
     shot = Path("/tmp") / f"fisch-freeze-{os.getpid()}.png"
     subprocess.run(["grim", "-o", o["name"], str(shot)], check=True)
     focus_output(o["name"])
+    was_full = compositor() == "sway" and (sway_sober_node() or {}).get("fullscreen_mode")
     try:
         proc = subprocess.Popen([sys.executable, "-c", SELECTOR, str(shot), str(o["x"]),
                                  str(o["y"]), str(o["width"]), str(o["height"])],
@@ -98,6 +117,8 @@ def select_frozen(r):
         if compositor() == "sway":
             for _ in range(20):
                 time.sleep(0.1)
+                if proc.poll() is not None:
+                    break
                 if '"fisch-freeze"' in run(["swaymsg", "-t", "get_tree"]).decode():
                     sway(f'[title="^fisch-freeze$"] fullscreen disable, '
                          f'move container to output {o["name"]}, focus, fullscreen enable')
@@ -107,6 +128,8 @@ def select_frozen(r):
     finally:
         shot.unlink(missing_ok=True)
         focus_sober()
+        if was_full:
+            sway(f'[app_id="{SOBER}"] fullscreen enable')
     if out.returncode != 0 or not out.stdout.strip():
         raise subprocess.CalledProcessError(out.returncode, "selector", out.stderr)
     return out.stdout.strip()
