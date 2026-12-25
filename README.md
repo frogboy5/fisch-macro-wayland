@@ -98,10 +98,27 @@ cd ~/fischmacro
 ```
 
 1. Get to a reel so the reel bar is on screen.
-2. After a 5-second countdown, the monitor Roblox is on freezes and the cursor becomes a crosshair.
+2. After a 3-second countdown, the monitor Roblox is on freezes and the cursor becomes a crosshair.
 3. Drag a box around the **whole reel bar**. Press Esc to cancel.
 
 The area is saved in `reel_config.json` relative to the Roblox window, so it keeps working on any monitor and at any window size.
+
+> **Avoid white backgrounds.** Try not to have anything white or bright behind the reel bar while fishing. The bar is found by its white color, so a white background can confuse it.
+
+---
+
+## Saves
+
+Keep several setups and switch between them, for example one per monitor or window size. Pick any name you like (`ocean` is just an example).
+
+| Command | What it does |
+|---|---|
+| `./macro.py save ocean` | Keep the current setup as "ocean" |
+| `./macro.py setup ocean` | Pick a new area and keep it as "ocean" |
+| `./macro.py load ocean` | Switch to "ocean" (stays in use until you change it) |
+| `./macro.py saves` | List your saves |
+
+Using a name that already exists replaces the old save. Saves are stored in `reel_config.json`, which stays on your computer and is not uploaded to GitHub.
 
 ---
 
@@ -113,6 +130,7 @@ Run `./macro.py --help` for the full list. In short:
 |---|---|
 | `./macro.py` | Start fishing |
 | `./macro.py setup` | Pick the reel bar area |
+| `./macro.py save NAME` / `load NAME` / `saves` | Save, switch or list setups |
 | `./macro.py test-click` | Hold left click on Roblox for 1 second, to check clicks work |
 | `./macro.py listen` | Show live rod-sound detection from the game audio |
 | `./macro.py isolate` / `unisolate` | Turn isolate mode on or off (Sway) |
@@ -125,7 +143,7 @@ Run `./macro.py --help` for the full list. In short:
 | Modes | `--jingle`, `--no-cast`, `--no-shake`, `--record` |
 | Casting | `--cast-min` [0.7], `--cast-max` [1.4], `--cast-delay` [0.5], `--recast-after` [20], `--start-delay` [3] |
 | Shaking | `--shake-start` [0.25], `--shake-every` [0.1], `--shake-time` [15] |
-| Reeling | `--lead` [0.3], `--gain` [1.5], `--end-after` [1.5], `--fish-tolerance` [25] |
+| Reeling | `--lead` [0.3], `--gain` [1.5], `--tap-every` [0.12], `--end-after` [1.5], `--fish-tolerance` [25] |
 | Audio / tools | `--bell-level` [80], `--source`, `--seconds` [60] |
 
 Times are in seconds. Example: `./macro.py --cast-delay 1.5`
@@ -136,7 +154,7 @@ A few values are fixed in `macro.py`: `START_HOLD` (1.75s hold at the start of e
 
 ## How it works
 
-**Reeling:** your bar is white (pale yellow while catching), and the fish is a thin bluish line. Each frame, the macro finds both in the reel area. It holds click to move the bar right and lets go to move it left. The bar has momentum, so it steers by where the bar will be a moment from now, not where it is now.
+**Reeling:** your bar is white (pale yellow while catching), and the fish is a thin bluish line. Each frame, the macro finds both in the reel area. It taps click quickly the whole time: longer taps move the bar right, shorter taps move it left. The bar has momentum, so it steers by where the bar will be a moment from now, not where it is now.
 
 **Isolate mode (Sway):** Sway can give different input devices separate "seats", each with its own cursor and focus. Isolate mode moves the macro's virtual input device to a new seat. Roblox follows that seat, and your other apps stay on your normal one.
 

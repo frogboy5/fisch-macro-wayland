@@ -114,7 +114,7 @@ def select_frozen(r):
 
 def setup_reel(cfg):
     print("REEL setup. Get to a reel so the reel bar is on screen.")
-    for i in range(5, 0, -1):
+    for i in range(3, 0, -1):
         print(f"\r  freezing the screen in {i}...", end="", flush=True)
         time.sleep(1)
     print()
@@ -141,6 +141,39 @@ def setup(which="all"):
         setup_reel(cfg)
     print("Change later with: ./macro.py setup")
     return cfg
+
+
+def save_setup(name):
+    cfg = load_config()
+    if "reel_box" not in cfg:
+        sys.exit("Nothing to save yet. Run ./macro.py setup first.")
+    saves = cfg.setdefault("saves", {})
+    replaced = name in saves
+    saves[name] = cfg["reel_box"]
+    save_config(cfg)
+    print(f"{'Replaced' if replaced else 'Added'} save '{name}'. Use it with: ./macro.py load {name}")
+
+
+def load_setup(name):
+    cfg = load_config()
+    if name not in cfg.get("saves", {}):
+        print(f"No save called '{name}'.")
+        list_setups()
+        sys.exit(1)
+    cfg["reel_box"] = cfg["saves"][name]
+    save_config(cfg)
+    print(f"Now using save '{name}'.")
+
+
+def list_setups():
+    cfg = load_config()
+    saves = cfg.get("saves", {})
+    if not saves:
+        print("No saves yet. Make one with: ./macro.py save NAME")
+        return
+    print("Saved setups:")
+    for name, box in saves.items():
+        print(f"  {name}{'  (in use)' if box == cfg.get('reel_box') else ''}")
 
 
 def fish_mask(arr, color, tol):
@@ -496,6 +529,35 @@ class BeatDriver(threading.Thread):
             self.streak = 0
 
 
+class TapDriver(threading.Thread):
+    """Taps quickly while reeling. duty = share of each tap spent pressed (1 = hold, None = off)."""
+
+    def __init__(self, mouse, every):
+        super().__init__(daemon=True)
+        self.mouse, self.every = mouse, every
+        self.duty = None
+
+    def run(self):
+        started = False
+        while True:
+            d = self.duty
+            if d is None:
+                if started:
+                    self.mouse.set(False)
+                started = False
+                time.sleep(0.005)
+                continue
+            started = True
+            t0 = time.time()
+            self.mouse.set(True)
+            if d >= 1:
+                time.sleep(0.005)
+                continue
+            time.sleep(self.every * d)
+            self.mouse.set(False)
+            time.sleep(max(self.every * (1 - d) / 2, t0 + self.every - time.time()))
+
+
 class Recorder:
 
     def __init__(self):
@@ -569,12 +631,15 @@ def fish(args, cfg):
         return box["geom"]
     state = {"reeling": False}
 
-    driver = None
+    driver = tapper = None
     if args.jingle:
         ear = BellListener(args.bell_level, on_event=rec.log)
         ear.start()
         driver = BeatDriver(mouse, BEAT, ear)
         driver.start()
+    else:
+        tapper = TapDriver(mouse, args.tap_every)
+        tapper.start()
 
     shake = {"on": False, "until": 0.0, "next": 0.0}
 
@@ -605,6 +670,8 @@ def fish(args, cfg):
         rec.log(f"cast released after {time.time() - start:.3f}s")
         return time.time()
 
+    print("DISCLAIMER: try not to have a white or bright background behind the reel bar while")
+    print("fishing. The bar is found by its white color, so a white background can confuse it.\n")
     if isolated():
         move_sober_audio("fisch")
         print("Isolated: the macro uses its own seat, use your mouse anywhere.")
@@ -646,15 +713,18 @@ def fish(args, cfg):
                     driver.duty = float(np.clip(0.5 + args.gain * error / width, 0.25, 0.95))
                     info = f"reeling: fish {target:5.0f} bar {center:5.0f} | {driver.status}"
                 elif now - reel_start < START_HOLD:
-                    mouse.set(True)
+                    tapper.duty = 1.0
                     info = "reeling: starting hold"
                 else:
-                    mouse.set(error > 0)
-                    info = f"reeling: fish {target:5.0f} bar {center:5.0f} {'HOLD' if error > 0 else 'let go'}"
+                    width = max(1, bar[1] - bar[0])
+                    tapper.duty = float(np.clip(0.5 + args.gain * error / width, 0.15, 0.85))
+                    info = f"reeling: fish {target:5.0f} bar {center:5.0f} | tapping {tapper.duty:.0%}"
             else:
                 prev_bar = None
                 if driver:
                     driver.duty = None
+                else:
+                    tapper.duty = None
                 mouse.set(False)
                 gone = now - last_seen
                 if state["reeling"] and gone > args.end_after:
@@ -692,6 +762,8 @@ def fish(args, cfg):
         stop_shake()
         if driver:
             driver.duty = None
+        if tapper:
+            tapper.duty = None
         mouse.set(False)
         rec.stop()
 
@@ -707,6 +779,12 @@ commands:
   isolate        macro gets its own input seat, game muted for you (Sway)
   unisolate      undo isolate (or press Super+Shift+C)
   record         record screen + audio for --seconds, for troubleshooting
+
+saves (keep several setups and switch between them):
+  save NAME      keep the current setup as NAME
+  setup NAME     pick a new area and keep it as NAME
+  load NAME      switch to NAME (stays in use until you change it)
+  saves          list your saves
 """
 
 HELP_BOTTOM = """\
@@ -715,6 +793,8 @@ examples:
   ./macro.py --jingle               fish with the Jingle Star Rod bell
   ./macro.py --cast-delay 1.5       wait longer after each catch
   ./macro.py isolate                then fish while using your PC
+  ./macro.py save ocean             keep the current setup as "ocean"
+  ./macro.py load ocean             switch back to it later
 
 times are in seconds; [default] is shown in brackets.
 """
@@ -722,12 +802,14 @@ times are in seconds; [default] is shown in brackets.
 
 def main():
     p = argparse.ArgumentParser(
-        prog="./macro.py", usage="%(prog)s [command] [options]",
+        prog="./macro.py", usage="%(prog)s [command] [name] [options]",
         description=HELP_TOP, epilog=HELP_BOTTOM,
         formatter_class=lambda prog: argparse.RawDescriptionHelpFormatter(
             prog, max_help_position=30, width=90))
     p.add_argument("command", nargs="?", default="run", help=argparse.SUPPRESS,
-                   choices=["run", "setup", "listen", "test-click", "isolate", "unisolate", "record"])
+                   choices=["run", "setup", "save", "load", "saves", "listen", "test-click",
+                            "isolate", "unisolate", "record"])
+    p.add_argument("name", nargs="?", help=argparse.SUPPRESS)
 
     g = p.add_argument_group("modes")
     g.add_argument("-jingle", "--jingle", action="store_true",
@@ -758,7 +840,9 @@ def main():
     g.add_argument("--lead", type=float, default=0.3, metavar="SEC",
                    help="predict the bar this far ahead [0.3]; raise if it overshoots")
     g.add_argument("--gain", type=float, default=1.5, metavar="N",
-                   help="steering strength in jingle mode [1.5]")
+                   help="steering strength [1.5]")
+    g.add_argument("--tap-every", type=float, default=0.12, metavar="SEC",
+                   help="time between reeling taps [0.12]; lower = faster taps")
     g.add_argument("--end-after", type=float, default=1.5, metavar="SEC",
                    help="bar gone this long = reel over [1.5]")
     g.add_argument("--fish-tolerance", type=int, default=25, metavar="N",
@@ -770,6 +854,10 @@ def main():
     g.add_argument("--source", metavar="SRC", help="listen: audio source or .wav file")
     g.add_argument("--seconds", type=float, default=60, metavar="SEC", help="record: how long [60]")
     args = p.parse_args()
+    if args.command in ("save", "load") and not args.name:
+        p.error(f"{args.command} needs a name, for example: ./macro.py {args.command} ocean")
+    if args.name and args.command not in ("setup", "save", "load"):
+        p.error(f"{args.command} doesn't take a name")
 
     if args.command == "record":
         record(args.seconds)
@@ -781,6 +869,14 @@ def main():
         test_click()
     elif args.command == "setup":
         setup()
+        if args.name:
+            save_setup(args.name)
+    elif args.command == "save":
+        save_setup(args.name)
+    elif args.command == "load":
+        load_setup(args.name)
+    elif args.command == "saves":
+        list_setups()
     elif args.command == "listen":
         print("Shows the bell-pitch level. JINGLE = bell heard, BOOM = nerf heard. Ctrl+C to stop.")
         try:
