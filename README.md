@@ -53,7 +53,7 @@ Rod abilities that use sound (like the Jingle Star Rod) listen to your computer'
 
 - **In Roblox / Fisch:** mute every sound in the game settings **except the rod's sound / music volume**.
 - **On your computer:** mute other apps (music, videos, Discord, and so on) while the macro runs.
-- **Or use isolate mode (Sway):** it moves Roblox's audio to a private channel, so other apps can't interfere. The game is also muted on your headphones, but the macro still hears it.
+- **Or use isolate mode (Sway):** it moves Roblox's audio to a private channel, so other apps can't interfere. You still hear the game; add `--mute` to silence it for you (the macro still hears it).
 
 ---
 
@@ -134,7 +134,7 @@ Run `./macro.py --help` for the full list. In short:
 | `./macro.py save NAME` / `load NAME` / `saves` | Save, switch or list setups |
 | `./macro.py test-click` | Hold left click on Roblox for 1 second, to check clicks work |
 | `./macro.py listen` | Show live rod-sound detection from the game audio |
-| `./macro.py isolate` / `unisolate` | Turn isolate mode on or off (Sway) |
+| `./macro.py isolate` / `unisolate` | Turn isolate mode on or off (Sway). `isolate --mute` also mutes the game for you |
 | `./macro.py record` | Record screen and audio, for troubleshooting or adding rods |
 
 ## Options
@@ -142,10 +142,10 @@ Run `./macro.py --help` for the full list. In short:
 | Group | Options |
 |---|---|
 | Modes | `--jingle`, `--no-cast`, `--no-shake`, `--record` |
-| Casting | `--cast-min` [0.7], `--cast-max` [1.4], `--cast-delay` [0.5], `--recast-after` [20], `--start-delay` [3] |
-| Shaking | `--shake-start` [0.25], `--shake-every` [0.1], `--shake-time` [15] |
+| Casting | `--cast-min` [0.7], `--cast-max` [1.4], `--cast-delay` [0.5], `--recast-after` [20], `--afk-guard` [45], `--start-delay` [3] |
+| Shaking | `--shake-start` [0.25], `--shake-every` [0.15], `--shake-time` [15] |
 | Reeling | `--lead` [0.3], `--gain` [1.5], `--tap-every` [0.12], `--end-after` [1.5], `--fish-tolerance` [25] |
-| Audio / tools | `--bell-level` [80], `--source`, `--seconds` [60] |
+| Audio / tools | `--bell-level` [80], `--mute`, `--source`, `--seconds` [60] |
 
 Times are in seconds. Example: `./macro.py --cast-delay 1.5`
 
@@ -160,7 +160,8 @@ A few values are fixed in `macro.py`: `START_HOLD` (1.75s hold at the start of e
 **Isolate mode (Sway):** Sway can give different input devices separate "seats", each with its own cursor and focus. Isolate mode moves the macro's virtual input device to a new seat. Roblox follows that seat, and your other apps stay on your normal one.
 
 ```sh
-./macro.py isolate      # turn on
+./macro.py isolate      # turn on (you still hear the game)
+./macro.py isolate --mute   # turn on and mute the game for you
 ./macro.py              # fish while using your PC
 ./macro.py unisolate    # turn off (or reload Sway)
 ```
@@ -175,6 +176,7 @@ The macro reads the screen, so keep the Roblox window visible on a monitor.
 |---|---|
 | Doesn't cast | Run `./macro.py test-click`. In normal mode, click into Roblox during the countdown |
 | Stuck on "waiting for a bite" | A cast didn't register (often the catch popup). Try `--cast-delay 1.5` |
+| Kicked for being AFK | The macro forces a cast if it sends no input for 45s (`--afk-guard`). If it still happens, run with `--record` and share the `events.log` |
 | Shake opens menus | Increase `--shake-start` or `--shake-every` |
 | Bar overshoots the fish | Raise `--lead`, for example to 0.45 |
 | Reel bar not detected | Run `./macro.py setup` again |

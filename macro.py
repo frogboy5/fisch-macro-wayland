@@ -19,7 +19,7 @@ FISH_COLOR = [64, 72, 81]
 
 
 def run(cmd):
-    return subprocess.run(cmd, check=True, capture_output=True).stdout
+    return subprocess.run(cmd, check=True, capture_output=True, timeout=5).stdout
 
 
 def grab(geom):
@@ -199,34 +199,57 @@ def list_setups():
         print(f"  {name}{'  (in use)' if box == cfg.get('reel_box') else ''}")
 
 
-def fish_mask(arr, color, tol):
+def fish_mask(arr, color, tol, row=None):
     h = arr.shape[0]
-    rows = arr[[h // 3, h // 2, (2 * h) // 3]].astype(int)
+    ys = [h // 3, h // 2, (2 * h) // 3] if row is None else [max(0, row - 4), row, min(h - 1, row + 4)]
+    rows = arr[ys].astype(int)
     near = (np.abs(rows - np.array(color)) <= tol).all(axis=2)
     blue = (rows[..., 2] >= rows[..., 0] + 8) & (rows[..., 2] >= rows[..., 1])
     return (near & blue).any(axis=0)
 
 
-def bright_mask(arr):
-    row = arr[arr.shape[0] // 2].astype(int)
-    return row.min(axis=1) > 170
+def bright_mask(arr, brown=False):
+    a = arr.astype(int)
+    r, g, b = a[..., 0], a[..., 1], a[..., 2]
+    mask = (r > 190) & (g > 180) & (b > 110)
+    if brown:
+        mask |= (r > 60) & (r < 180) & (r - g >= 15) & (r - b >= 22) & (g < 150)
+    return mask
 
 
-def find_bar(arr):
-    mask = list(bright_mask(arr)) + [False]
+def bar_in_row(mask_row, need, piece):
+    m = np.concatenate([[False], mask_row, [False]]).astype(np.int8)
+    d = np.diff(m)
+    starts, ends = np.nonzero(d == 1)[0], np.nonzero(d == -1)[0]
+    keep = (ends - starts) >= piece
+    starts, ends = starts[keep], ends[keep]
+    if not len(starts) or (ends - starts).max() < need:
+        return None
+    return int(starts[0]), int(ends[-1] - 1)
+
+
+def find_bar(arr, brown=False):
+    """Search every other row of the strip for a solid white bar; if several rows have one,
+    take the one nearest the middle (where the bar was when you ran setup).
+    brown=True also accepts the brown bar you get when the fish is outside it (only used
+    while already reeling, so brown scenery can't start a fake reel)."""
+    mask = bright_mask(arr, brown)
+    dark = arr.max(axis=2) < 60
     need = max(8, int(arr.shape[1] * 0.06))
     piece = max(3, int(arr.shape[1] * 0.015))
-    runs, start = [], None
-    for x, v in enumerate(mask):
-        if v and start is None:
-            start = x
-        elif not v and start is not None:
-            if x - start >= piece:
-                runs.append((start, x - 1))
-            start = None
-    if not runs or max(b - a + 1 for a, b in runs) < need:
-        return None
-    return runs[0][0], runs[-1][1]
+    mid = arr.shape[0] / 2
+    best = None
+    for y in range(0, arr.shape[0], 2):
+        hit = bar_in_row(mask[y], need, piece)
+        if not hit:
+            continue
+        # the real bar sits in the dark reel track; the catch popup/scenery doesn't
+        out = np.r_[dark[y, :hit[0]], dark[y, hit[1] + 1:]]
+        if len(out) and out.mean() < 0.5:
+            continue
+        if best is None or abs(y - mid) < abs(best[2] - mid):
+            best = (hit[0], hit[1], y)
+    return best
 
 
 STATE = Path(__file__).with_name(".isolate_state.json")
@@ -249,7 +272,7 @@ def unload_audio():
         STATE.unlink()
 
 
-def isolate_on():
+def isolate_on(mute=False):
     if compositor() != "sway":
         sys.exit("Isolate mode needs Sway (it uses Sway's multi-seat support).")
     unload_audio()
@@ -259,9 +282,17 @@ def isolate_on():
     null = run(["pactl", "load-module", "module-null-sink", "sink_name=fisch",
                 "sink_properties=device.description=Fisch"]).decode().strip()
     STATE.write_text(json.dumps({"modules": [null]}))
+    if not mute:
+        # play the private channel on your normal output too, so you still hear the game
+        loop = run(["pactl", "load-module", "module-loopback", "source=fisch.monitor",
+                    "latency_msec=30"]).decode().strip()
+        STATE.write_text(json.dumps({"modules": [loop, null]}))
     move_sober_audio("fisch")
     print("Isolated: the macro has its own seat, your mouse and keyboard stay normal.")
-    print("Game audio is muted for you (the macro still hears the jingle).")
+    if mute:
+        print("Game audio is muted for you (the macro still hears the jingle).")
+    else:
+        print("You still hear the game. To mute it: './macro.py isolate --mute'.")
     print("Undo: './macro.py unisolate' or Super+Shift+C.")
 
 
@@ -291,11 +322,17 @@ def compositor():
 
 
 def sway(cmd):
-    return subprocess.run(["swaymsg", cmd], capture_output=True, text=True)
+    try:
+        return subprocess.run(["swaymsg", cmd], capture_output=True, text=True, timeout=3)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 1, "", "timeout")
 
 
 def hypr(*args):
-    return subprocess.run(["hyprctl", *args], capture_output=True, text=True)
+    try:
+        return subprocess.run(["hyprctl", *args], capture_output=True, text=True, timeout=3)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 1, "", "timeout")
 
 
 def hypr_json(what):
@@ -357,7 +394,11 @@ def mouse_button(down):
     if compositor() == "sway":
         sway(f"seat {macro_seat()} cursor {'press' if down else 'release'} button1")
     else:
-        subprocess.run(["ydotool", "click", "0x40" if down else "0x80"], capture_output=True)
+        try:
+            subprocess.run(["ydotool", "click", "0x40" if down else "0x80"],
+                           capture_output=True, timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 _aim = {"xy": None, "checked": 0.0}
@@ -374,6 +415,7 @@ def aim_at_game():
 
 
 KEY_ENTER = 28
+INPUT = {"last": time.time()}
 
 
 def sober_has_focus():
@@ -394,7 +436,11 @@ def press_key(code):
             _warned["focus"] = time.time()
             print("\n  Roblox doesn't have focus: skipping key press so it can't type elsewhere")
         return
-    subprocess.run(["ydotool", "key", f"{code}:1", f"{code}:0"], capture_output=True)
+    try:
+        subprocess.run(["ydotool", "key", f"{code}:1", f"{code}:0"], capture_output=True, timeout=2)
+        INPUT["last"] = time.time()
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def test_click():
@@ -418,6 +464,7 @@ class Mouse:
         self.lock = threading.Lock()
 
     def _send(self, code):
+        INPUT["last"] = time.time()
         if code in ("0x40", "0xC0"):
             mouse_button(True)
         if code in ("0x80", "0xC0"):
@@ -576,9 +623,10 @@ class TapDriver(threading.Thread):
             if d >= 1:
                 time.sleep(0.005)
                 continue
-            time.sleep(self.every * d)
+            every = self.every * random.uniform(0.85, 1.15)
+            time.sleep(every * d)
             self.mouse.set(False)
-            time.sleep(max(self.every * (1 - d) / 2, t0 + self.every - time.time()))
+            time.sleep(max(every * (1 - d) / 2, t0 + every - time.time()))
 
 
 class Recorder:
@@ -647,12 +695,17 @@ def fish(args, cfg):
             r = sober_rect()
             if r:
                 fx, fy, fw, fh = cfg["reel_box"]
-                box["geom"] = (f"{r['x'] + round(fx * r['width'])},{r['y'] + round(fy * r['height'])} "
-                               f"{max(1, round(fw * r['width']))}x{max(1, round(fh * r['height']))}")
+                # Search a taller strip than the saved box, so the bar is found even if the
+                # window size changed and Roblox moved it up or down a little.
+                pad = max(fh, 0.05) * r["height"]
+                top = max(r["y"], round(r["y"] + fy * r["height"] - pad))
+                bottom = min(r["y"] + r["height"], round(r["y"] + (fy + fh) * r["height"] + pad))
+                box["geom"] = (f"{r['x'] + round(fx * r['width'])},{top} "
+                               f"{max(1, round(fw * r['width']))}x{max(1, bottom - top)}")
         if not box["geom"]:
             sys.exit("Couldn't find the Roblox (Sober) window.")
         return box["geom"]
-    state = {"reeling": False}
+    state = {"reeling": False, "last_seen": 0.0, "hits": 0}
 
     driver = tapper = None
     if args.jingle:
@@ -670,13 +723,15 @@ def fish(args, cfg):
         shake["on"] = False
 
     def reel_visible():
+        if time.time() - state["last_seen"] < 0.5:
+            return True
         return find_bar(np.asarray(grab(region()))) is not None
 
     def cast():
         if reel_visible():
             rec.log("cast skipped: reel bar already on screen")
             print(f"\r{'Not casting: something white is where the reel bar goes.':70}")
-            return time.time()
+            return time.time() - args.recast_after / 2
         print(f"\r{'Casting...':70}", end="", flush=True)
         mouse.set(True)
         start = time.time()
@@ -706,13 +761,22 @@ def fish(args, cfg):
 
     try:
         while True:
-            arr = np.asarray(grab(region()))
-            bar = find_bar(arr)
-            fish_cols = np.nonzero(fish_mask(arr, fish_col, args.fish_tolerance))[0]
+            try:
+                arr = np.asarray(grab(region()))
+            except (subprocess.SubprocessError, OSError, ValueError):
+                time.sleep(0.2)
+                continue
+            bar = find_bar(arr, brown=state["reeling"])
+            fish_cols = (np.nonzero(fish_mask(arr, fish_col, args.fish_tolerance, bar[2]))[0]
+                         if bar else np.array([]))
             now = time.time()
 
+            state["hits"] = state["hits"] + 1 if bar else 0
+            if bar and not state["reeling"] and state["hits"] < 2:
+                bar = None
             if bar:
                 last_seen = now
+                state["last_seen"] = now
                 if not state["reeling"]:
                     rec.log("reel started")
                     reel_start = now
@@ -763,12 +827,19 @@ def fish(args, cfg):
                       and now - last_cast > args.recast_after):
                     last_cast = cast()
                     continue
+                elif not state["reeling"] and now - INPUT["last"] > args.afk_guard:
+                    rec.log("afk guard: no input for a while, forcing a cast")
+                    stop_shake()
+                    last_cast = cast() if not args.no_cast else time.time()
+                    if args.no_cast:
+                        mouse.tap()
+                    continue
                 if shake["on"]:
                     if now > shake["until"]:
                         stop_shake()
                     elif now >= shake["next"]:
                         press_key(KEY_ENTER)
-                        shake["next"] = now + args.shake_every
+                        shake["next"] = now + args.shake_every * random.uniform(0.8, 1.3)
                 if state["reeling"]:
                     info = "lost reel..."
                 elif cast_at:
@@ -799,7 +870,7 @@ commands:
   setup          pick the reel bar area (screen freezes while you drag)
   test-click     hold left click on Roblox for 1s, to check clicks work
   listen         show live rod-sound detection from the game audio
-  isolate        macro gets its own input seat, game muted for you (Sway)
+  isolate        macro gets its own input seat (Sway); add --mute to mute the game for you
   unisolate      undo isolate (or press Super+Shift+C)
   record         record screen + audio for --seconds, for troubleshooting
 
@@ -848,14 +919,16 @@ def main():
                    help="wait after a catch before casting [0.5]")
     g.add_argument("--recast-after", type=float, default=20, metavar="SEC",
                    help="cast again if no bite for this long [20]")
+    g.add_argument("--afk-guard", type=float, default=45, metavar="SEC",
+                   help="force a cast if no input was sent for this long [45]")
     g.add_argument("--start-delay", type=float, default=3, metavar="SEC",
                    help="wait before the first cast [3]")
 
     g = p.add_argument_group("shaking")
     g.add_argument("--shake-start", type=float, default=0.25, metavar="SEC",
                    help="wait after casting before pressing Enter [0.25]")
-    g.add_argument("--shake-every", type=float, default=0.1, metavar="SEC",
-                   help="time between Enter presses [0.1]")
+    g.add_argument("--shake-every", type=float, default=0.15, metavar="SEC",
+                   help="time between Enter presses, slightly randomized [0.15]")
     g.add_argument("--shake-time", type=float, default=15, metavar="SEC",
                    help="give up shaking after this long [15]")
 
@@ -874,6 +947,8 @@ def main():
     g = p.add_argument_group("audio / tools")
     g.add_argument("--bell-level", type=float, default=80, metavar="N",
                    help="how loud the bell must be to count [80]")
+    g.add_argument("--mute", action="store_true",
+                   help="isolate: mute the game for you (the macro still hears it)")
     g.add_argument("--source", metavar="SRC", help="listen: audio source or .wav file")
     g.add_argument("--seconds", type=float, default=60, metavar="SEC", help="record: how long [60]")
     args = p.parse_args()
@@ -882,10 +957,13 @@ def main():
     if args.name and args.command not in ("setup", "save", "load"):
         p.error(f"{args.command} doesn't take a name")
 
+    if args.mute and args.command != "isolate":
+        p.error("--mute only works with isolate: ./macro.py isolate --mute")
+
     if args.command == "record":
         record(args.seconds)
     elif args.command == "isolate":
-        isolate_on()
+        isolate_on(args.mute)
     elif args.command == "unisolate":
         isolate_off()
     elif args.command == "test-click":
