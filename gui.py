@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Dark window for the Fisch macro: pick a rod, set its enchants and options, press Start."""
+"""Fischro's window: pick a rod, set its enchants and options, press Start."""
 import json
 import os
 import re
+import shutil
 import signal
 import sys
 import threading
@@ -11,14 +12,14 @@ from pathlib import Path
 
 from PIL import Image
 from PySide6.QtCore import (QAbstractListModel, QLocale, QModelIndex, QPointF, QProcess, QRectF,
-                            QSize, QSortFilterProxyModel, Qt, QTimer, Signal)
-from PySide6.QtGui import (QBrush, QColor, QDoubleValidator, QFont, QFontDatabase, QFontMetricsF,
+                            QSize, QSortFilterProxyModel, Qt, QTimer, QUrl, Signal)
+from PySide6.QtGui import (QBrush, QColor, QDesktopServices, QDoubleValidator, QFont, QFontDatabase, QFontMetricsF, QIcon,
                            QImage, QIntValidator, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen,
                            QPixmap, QShortcut, QTransform)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
                                QColorDialog, QFormLayout, QGridLayout, QHBoxLayout,
                                QInputDialog, QLabel, QLineEdit, QListView, QMainWindow, QMessageBox,
-                               QPushButton, QScrollArea, QStyle, QStyledItemDelegate,
+                               QPushButton, QScrollArea, QSlider, QStyle, QStyledItemDelegate,
                                QStyleOptionButton, QVBoxLayout, QWidget)
 
 import macro
@@ -29,6 +30,8 @@ HERE = Path(__file__).resolve().parent
 CONFIGS = HERE / "configs"
 CURRENT = CONFIGS / ".current"
 SETTINGS = CONFIGS / ".settings"
+DISCORD = "https://discord.gg/wY25T8hz2F"
+WINDOW_SIZES = ("1280x720", "1600x900", "1920x1080")
 UNSET = "Unset Rod"  # shown while you have no rods: the macro with its default options
 FAMILY = "Source Sans 3"
 
@@ -38,7 +41,8 @@ ROD_MODES = {"Pinion's Aria": "--pinion", "Jinglestar Rod": "--jingle"}
 ONLY_FOR = {"pinion_lead": "Pinion's Aria", "pinion_gain": "Pinion's Aria",
             "pinion_accel": "Pinion's Aria", "bell_level": "Jinglestar Rod"}
 HIDDEN = {"help", "command", "name", "mute", "source", "seconds", "jingle", "pinion",
-          "auto_area"}
+          "auto_area", "record", "sensitivity", "scroll_speed", "window_size",
+          "close_roblox"}
 
 RED, TEXT, DIM, GOLD = "#ff5a5a", "#f2f2f5", "#9a9aa8", "#ffd76a"
 DEFAULT_COLORS = {"accent": "#90eeb4", "background": "#08080d"}
@@ -50,6 +54,19 @@ def load_settings():
         return saved if isinstance(saved, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def window_settings():
+    """Settings of the game window, with anything unusable replaced by the default."""
+    saved = load_settings()
+
+    def number(key, default):
+        value = saved.get(key)
+        ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+        return min(3.0, max(0.05, value)) if ok else default
+    size = saved.get("window_size")
+    return {"sensitivity": number("sensitivity", macro.SENSITIVITY), "scroll": number("scroll", 1.0),
+            "size": size if size in WINDOW_SIZES else None, "mute": saved.get("window_mute") is True}
 
 
 def save_settings(**changes):
@@ -104,7 +121,12 @@ QPushButton:disabled {{ border-color: #33333f; color: #55555f; background: {BACK
 QPushButton#plain {{ background: {FIELD}; border-color: #3a3a4a; color: {TEXT}; }}
 QPushButton#plain:hover {{ background: {LINE}; }}
 QPushButton#plain:disabled {{ color: #55555f; }}
-QPushButton#stop {{ background: #1a0c0e; border-color: {RED}; color: {RED}; }}
+QPushButton#stop, QPushButton#isolate:checked {{ background: #1a0c0e; border-color: {RED};
+    color: {RED}; }}
+QPushButton#isolate:checked:disabled {{ border-color: #7a3034; color: #a04a4e; }}
+QSlider::groove:horizontal {{ height: 4px; background: {LINE}; }}
+QSlider::sub-page:horizontal {{ background: {ACCENT}; }}
+QSlider::handle:horizontal {{ width: 14px; margin: -6px 0; background: {ACCENT}; }}
 QCheckBox::indicator {{ width: 16px; height: 16px; border: 1px solid #4a4a5c; background: {FIELD}; }}
 QCheckBox::indicator:hover {{ border-color: #8a8a9c; }}
 QToolTip {{ background: {FIELD}; border: 1px solid #3a3a4a; color: {TEXT}; }}
@@ -598,9 +620,41 @@ class Settings(QDialog):
         self.update_button.clicked.connect(self.update_rods)
         page.addWidget(self.update_button, alignment=Qt.AlignmentFlag.AlignLeft)
 
+        page.addWidget(win.label("Isolated window", "head"))
+        now = window_settings()
+        form = QFormLayout()
+        self.sensitivity = self.slider(form, "Mouse sensitivity", now["sensitivity"], 200,
+                                       "How fast your mouse turns the camera. 1.00 is the same as "
+                                       "without the game window.\nThe macro's own camera moves "
+                                       "aren't changed.")
+        self.scroll = self.slider(form, "Scroll speed", now["scroll"], 300,
+                                  "How fast your scroll wheel zooms.")
+        self.size = QComboBox()
+        self.size.addItem("Automatic", None)
+        for size in WINDOW_SIZES:
+            self.size.addItem(size.replace("x", " x "), size)
+        self.size.setCurrentIndex(max(0, self.size.findData(now["size"])))
+        self.size.setToolTip("Used the next time the game window opens. On desktops that tile "
+                             "windows, keep this on Automatic.")
+        self.size.activated.connect(lambda: save_settings(window_size=self.size.currentData()))
+        form.addRow("Window size", self.size)
+        page.addLayout(form)
+        self.mute = Check("Mute the game for me")
+        self.mute.setToolTip("The macro still hears it.")
+        self.mute.setChecked(now["mute"])
+        self.mute.clicked.connect(self.save_window)
+        page.addWidget(self.mute)
+        reset = win.button("Reset isolated window", self.reset_window)
+        reset.setAutoDefault(False)
+        page.addWidget(reset, alignment=Qt.AlignmentFlag.AlignLeft)
+        # wait for the slider to rest, so dragging it doesn't apply every step
+        self.later = QTimer(self, singleShot=True, interval=150)
+        self.later.timeout.connect(self.save_window)
+        self.finished.connect(lambda: self.later.isActive() and self.save_window())
+
         page.addWidget(win.label("Desktop", "head"))
         self.sway = Check("Sway only features")
-        self.sway.setToolTip("Adds the Isolate checkbox to the top bar. "
+        self.sway.setToolTip("Adds the Isolate current button at the top right. "
                              "Turning this off turns isolate off too.")
         if not os.environ.get("SWAYSOCK"):
             self.sway.setText("Sway only features (you're not using Sway)")
@@ -612,10 +666,45 @@ class Settings(QDialog):
         self.message.setObjectName("dim")
         self.message.setMinimumHeight(48)
         page.addWidget(self.message)
+        discord = win.button("Join Discord", lambda: QDesktopServices.openUrl(QUrl(DISCORD)))
+        discord.setToolTip(DISCORD)
+        discord.setAutoDefault(False)
         close = win.button("Close", self.accept)
         close.setAutoDefault(False)
-        page.addWidget(close, alignment=Qt.AlignmentFlag.AlignRight)
+        bottom = QHBoxLayout()
+        bottom.addWidget(discord)
+        bottom.addStretch()
+        bottom.addWidget(close)
+        page.addLayout(bottom)
         self.show_colors()
+
+    def slider(self, form, text, value, most, tip):
+        """A slider from 0.05 to most/100, in steps of 0.05."""
+        s = QSlider(Qt.Orientation.Horizontal, minimum=1, maximum=most // 5)
+        s.setValue(round(value * 20))
+        s.setToolTip(tip)
+        number = QLabel(f"{s.value() / 20:.2f}")
+        number.setMinimumWidth(36)
+        s.valueChanged.connect(lambda v: (number.setText(f"{v / 20:.2f}"), self.later.start()))
+        row = QHBoxLayout()
+        row.addWidget(s)
+        row.addWidget(number)
+        form.addRow(text, row)
+        return s
+
+    def save_window(self):
+        self.later.stop()
+        save_settings(sensitivity=self.sensitivity.value() / 20, scroll=self.scroll.value() / 20,
+                      window_mute=self.mute.isChecked())
+        self.message.setText(self.win.apply_window())
+
+    def reset_window(self):
+        self.sensitivity.setValue(round(macro.SENSITIVITY * 20))
+        self.scroll.setValue(20)
+        self.size.setCurrentIndex(0)
+        self.mute.setChecked(False)
+        save_settings(window_size=None)
+        self.save_window()
 
     def show_colors(self):
         for key, b in self.swatches.items():
@@ -642,10 +731,11 @@ class Window(QMainWindow):
     progress = Signal(str, int, int)
     downloaded = Signal(str)
     rod_read = Signal(object, bool)
+    icon_ready = Signal()
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Fisch Macro")
+        self.setWindowTitle("Fischro")
         self.resize(1180, 820)
         self.theme = Theme()
         QApplication.instance().setStyleSheet(self.theme.style())
@@ -661,6 +751,10 @@ class Window(QMainWindow):
         self.last_read = None
         self.build()
         self.rod_read.connect(self.rod_was_read)
+        self.icon_ready.connect(self.show_icon)
+        self.show_icon()
+        if not wiki.ICON.exists():
+            threading.Thread(target=self.get_icon, daemon=True).start()
         self.timer = QTimer(self, interval=3000)
         self.timer.timeout.connect(self.read_rod)
         self.timer.timeout.connect(self.show_isolate)
@@ -672,6 +766,35 @@ class Window(QMainWindow):
             self.show_rods()
         else:
             self.start_download()
+
+    def get_icon(self):
+        try:
+            wiki.get_icon()
+            self.icon_ready.emit()
+        except Exception:
+            pass  # only decoration: tried again next time
+
+    def show_icon(self):
+        fish = QPixmap(str(wiki.ICON))
+        self.icon.setVisible(not fish.isNull())
+        if fish.isNull():
+            return
+        smooth = Qt.TransformationMode.SmoothTransformation
+        ratio = self.devicePixelRatioF()
+        small = fish.scaledToHeight(round(38 * ratio), smooth)
+        small.setDevicePixelRatio(ratio)
+        self.icon.setPixmap(small)
+        # the fish is white, so give it a dark tile to show up on light taskbars
+        tile = QPixmap(256, 256)
+        tile.fill(Qt.GlobalColor.transparent)
+        p = QPainter(tile)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#16161f"))
+        p.drawRoundedRect(0, 0, 256, 256, 48, 48)
+        p.drawPixmap(28, 28, fish.scaled(200, 200, Qt.AspectRatioMode.KeepAspectRatio, smooth))
+        p.end()
+        self.setWindowIcon(QIcon(tile))
 
     def say(self, text, rich=False):
         """Show a message at the bottom."""
@@ -711,27 +834,49 @@ class Window(QMainWindow):
         page = QVBoxLayout(root)
         page.setContentsMargins(16, 10, 16, 14)
         head = QGridLayout()
-        head.addWidget(self.label("Fisch Macro", "title"), 0, 0, Qt.AlignmentFlag.AlignHCenter)
+        head.setColumnStretch(0, 1)  # equal sides keep the title in the middle
+        head.setColumnStretch(2, 1)
+        title = QHBoxLayout()
+        title.setSpacing(10)
+        self.icon = QLabel()
+        title.addWidget(self.icon)
+        title.addWidget(self.label("Fischro", "title"))
+        head.addLayout(title, 0, 1)
+        right = QHBoxLayout()
+        right.addStretch()
+        self.isolate = QPushButton("Isolate current", checkable=True, objectName="isolate")
+        self.isolate.setToolTip("Isolates the Roblox that's already open: the macro gets its own "
+                                "mouse and keyboard, so you can use your PC while it fishes.\nSway reloads for a moment when you switch it. "
+                                "It stays on after you close this window.")
+        self.isolate.clicked.connect(lambda on: self.set_isolate(on))
+        right.addWidget(self.isolate)
+        self.window = QPushButton("Isolated window", checkable=True, objectName="isolate")
+        self.window.setToolTip("Opens Roblox in its own window with its own mouse and keyboard, so "
+                               "you can use your PC while it fishes.\nWorks on any desktop. Close "
+                               "Roblox first, and keep the new window visible.")
+        if not shutil.which("sway"):
+            self.window.setEnabled(False)
+            self.window.setToolTip("This needs Sway installed. You don't have to log in to it.")
+        self.window.clicked.connect(self.set_window)
+        left = QHBoxLayout()
+        left.addWidget(self.window)
+        left.addStretch()
+        head.addLayout(left, 0, 0)
         self.gear = GearButton()
         self.gear.clicked.connect(self.open_settings)
-        head.addWidget(self.gear, 0, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        right.addWidget(self.gear)
+        head.addLayout(right, 0, 2)
         page.addLayout(head)
 
         top = QHBoxLayout()
         top.addWidget(QLabel("Config file"))
         self.files = QComboBox()
-        self.files.setMinimumWidth(170)
+        self.files.setMinimumWidth(130)
         self.files.activated.connect(lambda: self.open_config(self.files.currentText()))
         top.addWidget(self.files)
         self.new_button = self.button("New", self.new_config)
         top.addWidget(self.new_button)
         top.addStretch()
-        self.isolate = Check("Isolate")
-        self.isolate.setToolTip("Gives the macro its own mouse and keyboard, so you can use your "
-                                "PC while it fishes.\nSway reloads for a moment when you switch it. "
-                                "It stays on after you close this window.")
-        self.isolate.clicked.connect(lambda on: self.set_isolate(on))
-        top.addWidget(self.isolate)
         self.auto = Check("Auto-detect rod")
         self.auto.setToolTip("Reads your rod and its enchants from the hotbar in the game "
                              "and picks it here")
@@ -745,7 +890,7 @@ class Window(QMainWindow):
         self.add_button = self.button("+ Add rods", self.add_rods, "add")
         top.addWidget(self.add_button)
         self.search = QLineEdit(placeholderText="Search rods...", clearButtonEnabled=True)
-        self.search.setFixedWidth(230)
+        self.search.setFixedWidth(170)
         self.search.textChanged.connect(self.refilter)
         top.addWidget(self.search)
         page.addLayout(top)
@@ -1004,7 +1149,7 @@ class Window(QMainWindow):
         self.fill_enchants()
         for dest, (a, w) in self.fields.items():
             if a.nargs == 0:
-                w.setChecked(bool(values.get(dest, False)))
+                w.setChecked(bool(values.get(dest, a.default)))
             else:
                 w.setText(str(values[dest]) if dest in values else "")
         self.reset.setEnabled(bool(saved.get("options")))
@@ -1061,7 +1206,7 @@ class Window(QMainWindow):
         self.fill_editor()
         self.changed()
 
-    # ---- isolate (Sway only)
+    # ---- isolate: the open game (Sway only), or a new game in its own window
 
     def sway_features(self):
         return bool(os.environ.get("SWAYSOCK")) and load_settings().get("sway") is True
@@ -1073,12 +1218,57 @@ class Window(QMainWindow):
             self.set_isolate(False)
 
     def show_isolate(self):
-        """Show the checkbox if it's turned on in the settings, ticked if isolate really is on."""
+        """Light up the buttons if they really are on. Only one kind can be used at a time."""
         on = self.sway_features()
         self.isolate.setVisible(on)
-        self.isolate.setEnabled(not self.proc)
+        window = macro.window_open()
+        self.isolate.setEnabled(not self.proc and not window)
+        self.window.setEnabled(not self.proc and bool(shutil.which("sway")))
+        if not self.proc:
+            self.window.setChecked(window)
         if on and not self.proc:
             self.isolate.setChecked(macro.isolated(fresh=True))
+
+    def apply_window(self):
+        """Use the settings in a game window that's already open. Returns what to tell the user."""
+        if not macro.window_open():
+            return ""
+        now = window_settings()
+        try:
+            macro.set_scroll(now["scroll"])
+            macro.set_mute(now["mute"])
+            if macro.WINDOW_MOUSE.exists():
+                macro.set_sensitivity(now["sensitivity"])
+                return "Applied to the open game window."
+        except (OSError, ValueError, macro.subprocess.SubprocessError) as e:
+            return f"Couldn't apply that to the open game window: {e}"
+        return "Reopen the game window to use the new sensitivity."
+
+    def set_window(self, on):
+        if not on:
+            ask = QMessageBox.question(self, "Isolated window",
+                                       "This closes the game window and Roblox with it. Close it?")
+            if ask != QMessageBox.StandardButton.Yes:
+                self.show_isolate()
+                return
+        if on:
+            now = window_settings()
+            args = ["window", "--sensitivity", str(now["sensitivity"]),
+                    "--scroll-speed", str(now["scroll"])]
+            args += ["--window-size", now["size"]] if now["size"] else []
+            args += ["--mute"] if now["mute"] else []
+            own = macro.window_sober()  # left from the last window: closed without asking
+            if any(game != own for game in macro.sobers()):
+                ask = QMessageBox.question(self, "Isolated window",
+                                           "Roblox is already running, maybe in the background. "
+                                           "Close it and open it in the isolated window?")
+                if ask != QMessageBox.StandardButton.Yes:
+                    self.show_isolate()
+                    return
+                args.append("--close-roblox")
+        self.launch(args if on else ["close-window"])
+        self.start.setEnabled(False)
+        self.say("Opening the game window..." if on else "Closing the game window...")
 
     def set_isolate(self, on):
         self.launch(["isolate" if on else "unisolate"])
@@ -1109,7 +1299,7 @@ class Window(QMainWindow):
         def work(reader=self.reader):
             try:
                 found = reader.read(fresh=starting)
-            except Exception as e:  # no game window, screenshot failed...
+            except (Exception, SystemExit) as e:  # no game window, screenshot failed...
                 print("Couldn't read the rod:", e, file=sys.stderr)
                 found = None
             self.rod_read.emit(found, starting)
@@ -1162,7 +1352,8 @@ class Window(QMainWindow):
                 continue
             a = self.fields[dest][0]
             if a.nargs == 0:
-                out += [a.option_strings[-1]] if value else []
+                if value != a.default:  # the last name of an option that's normally on is --no-...
+                    out.append(a.option_strings[-1])
             else:
                 out += [a.option_strings[-1], str(value)]
         return out
@@ -1280,8 +1471,8 @@ def main():
     # let Ctrl+C work here, and make sure the macro we start can receive it too
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     app = QApplication(sys.argv)
-    app.setApplicationName("Fisch Macro")
-    app.setDesktopFileName("fisch-macro")
+    app.setApplicationName("Fischro")
+    app.setDesktopFileName("fischro")
     app.setStyle("Fusion")
     win = Window()
     win.show()

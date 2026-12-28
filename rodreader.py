@@ -34,6 +34,7 @@ def alike(a, b):
 
 def hotbar():
     """Picture of the bottom middle of the Roblox window, or None if it isn't on screen."""
+    macro.use_window()
     if macro.compositor() == "sway" and not (macro.sway_sober_node() or {}).get("visible"):
         return None
     r = macro.sober_rect()

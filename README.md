@@ -1,4 +1,4 @@
-# Fisch Macro
+# Fischro
 
 An auto-fishing macro for **Fisch** (Roblox) on **Linux / Wayland**, with Roblox running through **Sober**.
 
@@ -9,7 +9,7 @@ It casts, shakes and reels for you. It reads the reel bar straight off the scree
 ## Features
 
 - **Auto-cast**: holds left click for a random 0.7–1.4 seconds.
-- **Perfect casts** (`--perfect`): zooms all the way in and back out so the camera is always in the same position, then watches the power meter and lets go at the green cap. Look at the water before you start it. If it can't get a perfect within 5 seconds, it lets go at a random time.
+- **Perfect casts** (on by default, `--no-perfect` turns them off): zooms all the way in and back out so the camera is always in the same position, then watches the power meter and lets go at the green cap. Look at the water before you start it. If it can't get a perfect within 5 seconds, it lets go at a random time.
 - **Auto-shake**: spams Enter after each cast until the reel starts.
 - **Auto-reel**: reads the reel bar and steers your bar onto the fish, predicting the bar's momentum so it doesn't overshoot.
 - **Works on any monitor**: the reel area follows the Roblox window if you move or resize it.
@@ -25,8 +25,8 @@ It casts, shakes and reels for you. It reads the reel bar straight off the scree
 | Desktop | Status |
 |---|---|
 | **Sway** | ✅ Full support, including isolate mode |
-| **Hyprland** | ✅ Supported (no isolate mode) |
-| Other Wayland compositors | ❌ Not yet. The desktop-specific code is a few small functions in `macro.py` (`sober_rect`, `outputs`, `cursor_to`, `mouse_button`, `focus_output`, `focus_sober`, `sober_has_focus`), so adding one is easy. PRs welcome! |
+| **Hyprland** | ✅ Supported. Use the [game window](#how-it-works) to fish while using your PC |
+| **GNOME, KDE, niri, others** | 🧪 Experimental, through the [game window](#how-it-works) |
 
 ---
 
@@ -112,7 +112,8 @@ The first start downloads every rod's picture and stats from the [Fisch Wiki](ht
 - Pinion's Aria and Jinglestar Rod use their special mode automatically.
 - A rod says **Customized** once you change one of its options.
 - **Delete rod** (or the Del key) takes a rod off your list. With no rods, an **Unset Rod** fishes with the default options.
-- The gear at the top right opens the settings: colors, **Update from wiki**, and **Sway only features**, which adds an **Isolate** checkbox to the top bar.
+- The gear at the top right opens the settings: colors, **Update from wiki**, and **Sway only features**, which adds a **Isolate current** button next to the gear.
+- **Isolated window** (top left, red while it's on) opens Roblox in its own window, so you can use your PC while it fishes (see [Game window](#how-it-works)). **Isolate current** does the same for the Roblox that is already open, on Sway only.
 - **Config file** switches between whole sets of rods and options (saved in `configs/`).
 - Press **Start**, then click into Roblox within 3 seconds. **Stop** ends it.
 
@@ -164,6 +165,7 @@ Run `./macro.py --help` for the full list. In short:
 | `./macro.py save NAME` / `load NAME` / `saves` | Save, switch or list setups |
 | `./macro.py test-click` | Hold left click on Roblox for 1 second, to check clicks work |
 | `./macro.py listen` | Show live rod-sound detection from the game audio |
+| `./macro.py window` / `close-window` | Open or close Roblox in its own window (any desktop) |
 | `./macro.py isolate` / `unisolate` | Turn isolate mode on or off (Sway). `isolate --mute` also mutes the game for you |
 | `./macro.py record` | Record screen and audio, for troubleshooting or adding rods |
 
@@ -171,7 +173,7 @@ Run `./macro.py --help` for the full list. In short:
 
 | Group | Options |
 |---|---|
-| Modes | `--jingle`, `--pinion`, `--perfect`, `--no-cast`, `--no-shake`, `--auto-area`, `--record` |
+| Modes | `--jingle`, `--pinion`, `--no-perfect`, `--no-cast`, `--no-shake`, `--auto-area`, `--record` |
 | Casting | `--cast-lead` [0.05], `--zoom` [8], `--tilt` [155], `--turn-time` [1.5], `--cast-min` [0.7], `--cast-max` [1.4], `--cast-delay` [0.5], `--recast-after` [20], `--afk-guard` [45], `--start-delay` [3] |
 | Shaking | `--shake-start` [0.25], `--shake-every` [0.15], `--shake-time` [15] |
 | Reeling | `--lead` [0.3], `--gain` [1.5], `--tap-every` [0.12], `--end-after` [1.5], `--fish-tolerance` [25] |
@@ -186,6 +188,18 @@ A few values are fixed in `macro.py`: `START_HOLD` (1.75s hold at the start of e
 ## How it works
 
 **Reeling:** your bar is white (pale yellow while catching), and the fish is a thin bluish line. Each frame, the macro finds both in the reel area. It taps click quickly the whole time: longer taps move the bar right, shorter taps move it left. The bar has momentum, so it steers by where the bar will be a moment from now, not where it is now.
+
+**Game window (any desktop, experimental):** opens a small Sway inside a normal window, with Roblox running in it. That Sway has its own cursor and keyboard, so the macro doesn't touch your real ones. You need `sway` installed, but you don't log in to it, and `ydotool` isn't needed. It adds about 20 MB of memory.
+
+The mouse sensitivity (half speed by default), scroll speed, size and sound of this window are in the GUI's settings, or use `--sensitivity`, `--scroll-speed`, `--window-size` and `--mute` with `./macro.py window`. If Roblox is still running, add `--close-roblox` to close it first. A small mouse fix (`window_mouse.c`) is built the first time, which needs a C compiler such as `gcc`. Without it the camera turns far too fast.
+
+```sh
+./macro.py window         # close Roblox first; it reopens inside the window
+./macro.py                # fish while using your PC
+./macro.py close-window
+```
+
+Keep the window visible: a hidden or minimized game may stop updating.
 
 **Isolate mode (Sway):** Sway can give different input devices separate "seats", each with its own cursor and focus. Isolate mode moves the macro's virtual input device to a new seat. Roblox follows that seat, and your other apps stay on your normal one.
 
@@ -206,7 +220,7 @@ The macro reads the screen, so keep the Roblox window visible on a monitor.
 |---|---|
 | Doesn't cast | Run `./macro.py test-click`. In normal mode, click into Roblox during the countdown |
 | Casts aren't perfect | Late (past the cap): raise `--cast-lead`, for example to 0.08. Early: lower it to 0.02 |
-| `--perfect` camera position is off | Run `./macro.py position` and adjust `--zoom`, `--tilt` and `--turn-time` (1.5 is meant to be half a turn) |
+| Perfect cast camera position is off | Run `./macro.py position` and adjust `--zoom`, `--tilt` and `--turn-time` (1.5 is meant to be half a turn) |
 | Stuck on "waiting for a bite" | A cast didn't register (often the catch popup). Try `--cast-delay 1.5` |
 | Kicked for being AFK | The macro forces a cast if it sends no input for 45s (`--afk-guard`). If it still happens, run with `--record` and share the `events.log` |
 | Shake opens menus | Increase `--shake-start` or `--shake-every` |

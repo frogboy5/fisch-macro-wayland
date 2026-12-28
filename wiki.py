@@ -6,6 +6,7 @@ Font: Source Sans 3 by Adobe, SIL Open Font License.
 """
 import json
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -17,6 +18,8 @@ DATA = Path(__file__).with_name("wiki_data")
 IMAGES = DATA / "rods"
 FONTS = DATA / "fonts"
 INDEX = DATA / "wiki.json"
+ICON = DATA / "icon.png"
+ICON_FILE = "File:Crew Icon Fisch.png"
 
 SITE = "https://fischipedia.org/w/"
 FONT_URL = "https://raw.githubusercontent.com/adobe-fonts/source-sans/release/TTF/"
@@ -26,7 +29,7 @@ STATS = ["lure", "luck", "control", "resilience", "max_weight", "line_dist", "le
 
 
 def get(url, tries=4):
-    req = urllib.request.Request(url, headers={"User-Agent": "fisch-macro-gui/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "fischro/1.0"})
     for i in range(tries):
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
@@ -211,6 +214,16 @@ def parse_enchants(text):
             if bonus:
                 now["bonus"].append(list(bonus))
     return out
+
+
+def get_icon():
+    """The game's fish symbol, used as the program's icon."""
+    page = next(api(prop="imageinfo", iiprop="url", titles=ICON_FILE))["pages"][0]
+    data = get(page["imageinfo"][0]["url"])
+    DATA.mkdir(exist_ok=True)
+    tmp = ICON.with_suffix(f".{threading.get_ident()}")
+    tmp.write_bytes(data)
+    tmp.replace(ICON)
 
 
 def download(progress=lambda text, done, total: None):

@@ -5,6 +5,9 @@ import json
 import os
 import random
 import re
+import shutil
+import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -18,8 +21,13 @@ CONFIG = Path(__file__).with_name("reel_config.json")
 FISH_COLOR = [64, 72, 81]
 
 
+# Environment for commands that act on the game. None = the normal desktop; while the game runs
+# in its own window (see use_window) it points at the small Sway in there.
+_game = {"env": None}
+
+
 def run(cmd):
-    return subprocess.run(cmd, check=True, capture_output=True, timeout=5).stdout
+    return subprocess.run(cmd, check=True, capture_output=True, timeout=5, env=_game["env"]).stdout
 
 
 def grab(geom):
@@ -107,13 +115,14 @@ def select_frozen(r):
     o = next(o for o in outputs()
              if o["x"] <= cx < o["x"] + o["width"] and o["y"] <= cy < o["y"] + o["height"])
     shot = Path("/tmp") / f"fisch-freeze-{os.getpid()}.png"
-    subprocess.run(["grim", "-o", o["name"], str(shot)], check=True)
+    subprocess.run(["grim", "-o", o["name"], str(shot)], check=True, env=_game["env"])
     focus_output(o["name"])
     was_full = compositor() == "sway" and (sway_sober_node() or {}).get("fullscreen_mode")
     try:
         proc = subprocess.Popen([sys.executable, "-c", SELECTOR, str(shot), str(o["x"]),
                                  str(o["y"]), str(o["width"]), str(o["height"])],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                env=_game["env"])
         if compositor() == "sway":
             for _ in range(20):
                 time.sleep(0.1)
@@ -264,7 +273,8 @@ def isolated(fresh=False):
     if fresh or time.time() - _isolated["checked"] > 2:
         _isolated["checked"] = time.time()
         try:
-            seats = json.loads(run(["swaymsg", "-t", "get_seats", "-r"]))
+            seats = json.loads(subprocess.run(["swaymsg", "-t", "get_seats", "-r"], check=True,
+                                              capture_output=True, timeout=5).stdout)
             _isolated["on"] = any(s["name"] == "macro" and any(d["identifier"] == YDO
                                   for d in s["devices"]) for s in seats)
         except (subprocess.SubprocessError, OSError, ValueError):
@@ -273,7 +283,51 @@ def isolated(fresh=False):
 
 
 def macro_seat():
-    return "macro" if isolated() else "seat0"
+    return "macro" if isolated() and not in_window() else "seat0"
+
+
+def own_input():
+    """True if the macro has its own mouse and keyboard, so yours stay free."""
+    return in_window() or isolated()
+
+
+_audio = {"on": False, "checked": 0.0}
+
+
+def private_audio():
+    """True if the game's sound has its own channel, which other apps can't disturb."""
+    if time.time() - _audio["checked"] > 2:
+        _audio["checked"] = time.time()
+        try:
+            sinks = run(["pactl", "list", "short", "sinks"]).decode().splitlines()
+            _audio["on"] = any(line.split("\t")[1:2] == ["fisch"] for line in sinks)
+        except (subprocess.SubprocessError, OSError):
+            _audio["on"] = False
+    return _audio["on"]
+
+
+def load_audio(mute=False):
+    run(["pactl", "load-module", "module-null-sink", "sink_name=fisch",
+         "sink_properties=device.description=Fisch"])
+    if not mute:
+        # play the private channel on your normal output too, so you still hear the game
+        run(["pactl", "load-module", "module-loopback", "source=fisch.monitor",
+             "latency_msec=30"])
+    move_sober_audio("fisch")
+    _audio["checked"] = 0.0
+
+
+def set_mute(mute):
+    """Hear the private channel or not. The macro hears it either way."""
+    loops = [line.split("\t")[0] for line in
+             run(["pactl", "list", "short", "modules"]).decode().splitlines()
+             if "module-loopback" in line and "source=fisch.monitor" in line]
+    if mute:
+        for number in loops:
+            subprocess.run(["pactl", "unload-module", number], capture_output=True)
+    elif not loops and private_audio():
+        run(["pactl", "load-module", "module-loopback", "source=fisch.monitor",
+             "latency_msec=30"])
 
 
 def unload_audio():
@@ -290,11 +344,14 @@ def unload_audio():
         move_sober_audio(run(["pactl", "get-default-sink"]).decode().strip())
         for number in ours:
             subprocess.run(["pactl", "unload-module", number], capture_output=True)
+        _audio["checked"] = 0.0
 
 
 def isolate_on(mute=False):
     if compositor() != "sway":
-        sys.exit("Isolate mode needs Sway (it uses Sway's multi-seat support).")
+        sys.exit("This needs Sway. On other desktops, use './macro.py window' instead.")
+    if window_open():
+        sys.exit("The game is already isolated in its own window.")
     unload_audio()
     sway("reload")
     time.sleep(1.5)
@@ -302,13 +359,7 @@ def isolate_on(mute=False):
     time.sleep(0.3)
     if not isolated(fresh=True):
         sys.exit("Couldn't isolate: the macro's input device wasn't found. Is ydotool running?")
-    run(["pactl", "load-module", "module-null-sink", "sink_name=fisch",
-         "sink_properties=device.description=Fisch"])
-    if not mute:
-        # play the private channel on your normal output too, so you still hear the game
-        run(["pactl", "load-module", "module-loopback", "source=fisch.monitor",
-             "latency_msec=30"])
-    move_sober_audio("fisch")
+    load_audio(mute)
     if mute:
         print("Game audio is muted for you (the macro still hears the jingle).")
     else:
@@ -335,17 +386,352 @@ def isolate_off():
 SOBER = "org.vinegarhq.Sober"
 
 
+# Game window: a small Sway running as a normal window on any desktop, with
+# Roblox inside. Commands talk to that Sway, so the real desktop doesn't matter.
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+WINDOW_SOCK = RUNTIME / "fisch-sway.sock"
+WINDOW_DISPLAY = RUNTIME / "fisch-sway.display"
+WINDOW_LOG = RUNTIME / "fisch-sway.log"
+WINDOW_MOUSE = RUNTIME / "fisch-sway.mouse"  # the sensitivity, only there if the mouse fix is on
+WINDOW_GAME = RUNTIME / "fisch-sway.game"  # which running Sober was started in the window
+MOUSE_FIX = Path(__file__).with_name("window_mouse.c")
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "fischro"
+SENSITIVITY = 0.5
+WINDOW_CONFIG = """\
+xwayland disable
+default_border none
+for_window [app_id="{sober}"] fullscreen enable
+exec echo "$WAYLAND_DISPLAY" > "{display}"
+exec env -u DISPLAY -u LD_PRELOAD {game} 3>"{game_id}"
+{size}"""
+
+
+def in_window():
+    return _game["env"] is not None
+
+
+def window_sway(*args):
+    try:
+        return subprocess.run(["swaymsg", "-s", str(WINDOW_SOCK), *args],
+                              capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return subprocess.CompletedProcess(args, 1, "", "")
+
+
+def window_open():
+    if not WINDOW_SOCK.exists() or not WINDOW_DISPLAY.exists():
+        return False
+    out = window_sway("-t", "get_outputs", "-r")
+    # closing the window from the desktop leaves Sway running with no screens
+    return out.returncode == 0 and bool(json.loads(out.stdout or "[]"))
+
+
+def use_window():
+    """Act on the game window if it's open, else on the normal desktop."""
+    _game["env"] = {**os.environ, "SWAYSOCK": str(WINDOW_SOCK),
+                    "WAYLAND_DISPLAY": WINDOW_DISPLAY.read_text().strip()} if window_open() else None
+
+
+def sobers():
+    """IDs of every running Sober. It keeps running for a while after its window is closed."""
+    try:
+        out = subprocess.run(["flatpak", "ps", "--columns=instance,application"],
+                             capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return [line.split()[0] for line in out.splitlines() if line.split()[1:] == [SOBER]]
+
+
+def window_sober():
+    """ID of the Sober that was started in the game window, if it's still running."""
+    try:
+        game = WINDOW_GAME.read_text().strip()
+    except OSError:
+        return None
+    return game if game in sobers() else None
+
+
+def sober_running():
+    return bool(sobers())
+
+
+def close_sober(game, wait=0.0):
+    """Stop one Sober, after giving it some time to close by itself."""
+    def closed(seconds):
+        end = time.time() + seconds
+        while game in sobers():
+            if time.time() > end:
+                return False
+            time.sleep(0.1)
+        return True
+
+    if not closed(wait):
+        subprocess.run(["flatpak", "kill", game], capture_output=True, timeout=10)
+        closed(3)
+
+
+def set_sensitivity(value):
+    """Works while the game window is open too."""
+    with open(WINDOW_MOUSE, "r+b" if WINDOW_MOUSE.exists() else "wb") as f:
+        f.write(struct.pack("=f", min(20, max(0.01, value))))
+
+
+def set_scroll(value):
+    """Your scroll wheel in the game window. The macro's own zooming isn't changed."""
+    for i in json.loads(window_sway("-t", "get_inputs", "-r").stdout or "[]"):
+        if i["type"] == "pointer" and "virtual" not in i["identifier"]:
+            window_sway(f'input "{i["identifier"]}" scroll_factor {value}')
+
+
+def set_window_size(size):
+    return window_sway(f"output * mode --custom {size}")
+
+
+def mouse_fix():
+    """Path of Sway and the environment that loads the mouse fix into it. Sway is copied, since
+    the installed one has extra rights and ignores add-ons."""
+    real, cc = shutil.which("sway"), shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    sway_copy, fix = CACHE / "sway", CACHE / "window_mouse.so"
+    try:
+        CACHE.mkdir(parents=True, exist_ok=True)
+        if not fix.exists() or fix.stat().st_mtime < MOUSE_FIX.stat().st_mtime:
+            if not cc:
+                raise OSError("a C compiler is needed, for example gcc")
+            tmp = fix.with_suffix(f".{os.getpid()}")
+            subprocess.run([cc, "-shared", "-fPIC", "-O2", str(MOUSE_FIX), "-o", str(tmp), "-ldl"],
+                           check=True, capture_output=True, timeout=60)
+            tmp.replace(fix)
+        new = Path(real).stat()
+        if not sway_copy.exists() or (sway_copy.stat().st_size, int(sway_copy.stat().st_mtime)) \
+                != (new.st_size, int(new.st_mtime)):
+            tmp = sway_copy.with_suffix(f".{os.getpid()}")
+            shutil.copy2(real, tmp)
+            os.chmod(tmp, 0o700)
+            try:
+                os.removexattr(tmp, "security.capability")
+            except OSError:
+                pass
+            tmp.replace(sway_copy)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"The camera will be too fast in the game window: couldn't build the mouse fix ({e}).")
+        return real, {}
+    return str(sway_copy), {"LD_PRELOAD": str(fix), "FISCH_SENSITIVITY": str(WINDOW_MOUSE)}
+
+
+def window_on(game=f"flatpak run --instance-id-fd=3 {SOBER}", sensitivity=SENSITIVITY, scroll=1.0, size=None,
+              mute=False, close_roblox=False):
+    if window_open():
+        sys.exit("The game window is already open.")
+    if not shutil.which("flatpak"):
+        sys.exit("Flatpak wasn't found. It's needed to start Roblox (Sober).")
+    if not shutil.which("sway"):
+        sys.exit("The game window needs Sway installed (you don't have to log in to it).")
+    if not os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("DISPLAY"):
+        sys.exit("No desktop found.")
+    window_off()  # what's left of a window that was closed from the desktop
+    if close_roblox:
+        for other in sobers():
+            close_sober(other)
+    for _ in range(25):
+        if not sober_running():
+            break
+        time.sleep(0.2)
+    else:
+        sys.exit("Roblox is already running, maybe in the background. Close it first, or add "
+                 "--close-roblox.")
+    config = RUNTIME / "fisch-sway.conf"
+    config.write_text(WINDOW_CONFIG.format(
+        sober=SOBER, display=WINDOW_DISPLAY, game=game, game_id=WINDOW_GAME,
+        size=f"output * mode --custom {size}\n" if size else ""))
+    env = {**os.environ, "SWAYSOCK": str(WINDOW_SOCK)}
+    env.setdefault("WLR_BACKENDS", "wayland" if os.environ.get("WAYLAND_DISPLAY") else "x11")
+    program, fix = mouse_fix()
+    env |= fix
+    if fix:
+        set_sensitivity(sensitivity)
+    if env["WLR_BACKENDS"] == "x11":
+        env["FISCH_ONLY_POSITIONS"] = "1"
+    with open(WINDOW_LOG, "w") as log:
+        proc = subprocess.Popen([program, "-c", str(config)], env=env, stdout=log, stderr=log,
+                                stdin=subprocess.DEVNULL, start_new_session=True)
+    for _ in range(50):
+        time.sleep(0.2)
+        if proc.poll() is not None:
+            break
+        if window_open():
+            set_scroll(scroll)
+            try:
+                unload_audio()
+                load_audio(mute)
+            except (subprocess.SubprocessError, OSError, ValueError):
+                print("Couldn't give the game its own sound channel, so other sounds may "
+                      "confuse the rods that listen.")
+            print("Roblox is starting in its own window. Keep that window visible.")
+            return
+    window_off()
+    sys.exit(f"The game window didn't open. Details: {WINDOW_LOG}")
+
+
+def window_off():
+    if WINDOW_SOCK.exists():
+        window_sway("exit")
+        for _ in range(20):
+            if not WINDOW_SOCK.exists():
+                break
+            time.sleep(0.1)
+    # Sober stays in the background without its window, and then Roblox couldn't be opened again
+    left = window_sober()
+    if left:
+        close_sober(left, wait=2)
+    WINDOW_GAME.unlink(missing_ok=True)
+    WINDOW_SOCK.unlink(missing_ok=True)
+    WINDOW_DISPLAY.unlink(missing_ok=True)
+    WINDOW_MOUSE.unlink(missing_ok=True)
+    _game["env"] = None
+
+
+def window_close():
+    window_off()
+    if not isolated(fresh=True):  # isolate on the normal desktop still needs its sound channel
+        try:
+            unload_audio()
+        except (subprocess.SubprocessError, OSError, ValueError):
+            pass
+    print("Game window closed.")
+
+
+class WindowInput:
+    """Types and moves the mouse in the game window only, using Wayland's virtual-keyboard
+    and virtual-pointer protocols.
+
+    ydotool can't do this: it acts on whatever is focused on the real desktop.
+    """
+
+    KEYMAP = (b'xkb_keymap { xkb_keycodes { include "evdev" }; xkb_types { include "complete" }; '
+              b'xkb_compat { include "complete" }; xkb_symbols { include "pc+us+inet(evdev)" }; };\0')
+    # numbered in the order they are created, as Wayland requires
+    REGISTRY, SYNC, SEAT, MANAGER, POINTERS, KEYBOARD, POINTER = 2, 3, 4, 5, 6, 7, 8
+
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(2)
+        self.sock.connect(str(RUNTIME / WINDOW_DISPLAY.read_text().strip()))
+        self.next_id = self.SYNC
+        self._send(1, 1, struct.pack("=I", self.REGISTRY))
+        found = self._sync()
+        for name, new_id in (("wl_seat", self.SEAT),
+                             ("zwp_virtual_keyboard_manager_v1", self.MANAGER),
+                             ("zwlr_virtual_pointer_manager_v1", self.POINTERS)):
+            if name not in found:
+                raise OSError(f"{name} not available")
+            text = name.encode() + b"\0"
+            text += b"\0" * (-len(text) % 4)
+            self._send(self.REGISTRY, 0, struct.pack("=II", found[name], len(name) + 1) + text
+                       + struct.pack("=II", 1, new_id))
+        self._send(self.MANAGER, 0, struct.pack("=II", self.SEAT, self.KEYBOARD))
+        fd = os.memfd_create("fisch-keymap")
+        try:
+            os.write(fd, self.KEYMAP)
+            self._send(self.KEYBOARD, 0, struct.pack("=II", 1, len(self.KEYMAP)), fd)
+        finally:
+            os.close(fd)
+        self._send(self.POINTERS, 0, struct.pack("=II", self.SEAT, self.POINTER))
+        self.next_id = self.POINTER + 1
+        self._sync()
+        time.sleep(0.3)  # let the game notice its new mouse, or the first click is lost
+
+    def _send(self, obj, opcode, body=b"", fd=None):
+        msg = struct.pack("=II", obj, (len(body) + 8) << 16 | opcode) + body
+        if fd is None:
+            self.sock.sendall(msg)
+        else:
+            socket.send_fds(self.sock, [msg], [fd])
+
+    def _read(self, n):
+        data = b""
+        while len(data) < n:
+            part = self.sock.recv(n - len(data))
+            if not part:
+                raise OSError("game window closed")
+            data += part
+        return data
+
+    def _sync(self):
+        """Wait until Sway has handled everything sent so far; returns the globals seen."""
+        done, found = self.next_id, {}
+        self._send(1, 0, struct.pack("=I", done))
+        while True:
+            obj, head = struct.unpack("=II", self._read(8))
+            body = self._read((head >> 16) - 8)
+            if obj == 1 and head & 0xFFFF == 0:
+                raise OSError(f"Wayland error: {body[12:].rstrip(bytes(1)).decode(errors='replace')}")
+            if obj == done:
+                return found
+            if obj == self.REGISTRY and head & 0xFFFF == 0:
+                name, size = struct.unpack("=II", body[:8])
+                found.setdefault(body[8:8 + size - 1].decode(), name)
+
+    @staticmethod
+    def _now():
+        return int(time.monotonic() * 1000) & 0xFFFFFFFF
+
+    def key(self, code, down):
+        self._send(self.KEYBOARD, 1, struct.pack("=III", self._now(), code, int(down)))
+        self._sync()
+
+    def button(self, down):
+        left = 0x110
+        self._send(self.POINTER, 2, struct.pack("=III", self._now(), left, int(down)))
+        self._send(self.POINTER, 4)
+        self._sync()
+
+    def move(self, x, y):
+        try:  # undo the sensitivity: it's for your mouse, the macro needs exact distances
+            scale = 256 / struct.unpack("=f", WINDOW_MOUSE.read_bytes())[0]
+        except (OSError, struct.error):
+            scale = 256
+        self._send(self.POINTER, 0, struct.pack("=Iii", self._now(), round(x * scale),
+                                                round(y * scale)))
+        self._send(self.POINTER, 4)
+        self._sync()
+
+    def scroll(self, steps):
+        """Positive = up, like ydotool."""
+        self._send(self.POINTER, 5, struct.pack("=I", 0))
+        self._send(self.POINTER, 7, struct.pack("=IIii", self._now(), 0, -steps * 15 * 256, -steps))
+        self._send(self.POINTER, 4)
+        self._sync()
+
+
+_window_input = None
+_window_lock = threading.Lock()  # reeling and shaking come from different threads
+
+
+def window_input(action, *args):
+    """Do something in the game window, connecting to it first if needed."""
+    global _window_input
+    with _window_lock:
+        try:
+            _window_input = _window_input or WindowInput()
+            getattr(_window_input, action)(*args)
+        except OSError:
+            _window_input = None
+            raise
+
+
 def compositor():
-    if os.environ.get("SWAYSOCK"):
+    if in_window() or os.environ.get("SWAYSOCK"):
         return "sway"
     if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
         return "hyprland"
-    sys.exit("Unsupported desktop: this macro supports Sway and Hyprland (Wayland).")
+    sys.exit("Open the game with './macro.py window' first (needed on every desktop "
+             "except Sway and Hyprland).")
 
 
 def sway(cmd):
     try:
-        return subprocess.run(["swaymsg", cmd], capture_output=True, text=True, timeout=3)
+        return subprocess.run(["swaymsg", cmd], capture_output=True, text=True, timeout=3,
+                              env=_game["env"])
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(cmd, 1, "", "timeout")
 
@@ -413,7 +799,12 @@ def cursor_to(x, y):
 
 
 def mouse_button(down):
-    if compositor() == "sway":
+    if in_window():
+        try:
+            window_input("button", down)
+        except OSError:
+            pass  # the window lets go of the button when the connection drops
+    elif compositor() == "sway":
         sway(f"seat {macro_seat()} cursor {'press' if down else 'release'} button1")
     else:
         try:
@@ -460,10 +851,23 @@ def press_key(code):
             print("\n  Roblox doesn't have focus: skipping key press so it can't type elsewhere")
         return
     try:
-        subprocess.run(["ydotool", "key", f"{code}:1", f"{code}:0"], capture_output=True, timeout=2)
+        if in_window():
+            send_key(code, True)
+            time.sleep(0.02)
+            send_key(code, False)
+        else:
+            subprocess.run(["ydotool", "key", f"{code}:1", f"{code}:0"],
+                           capture_output=True, timeout=2)
         INPUT["last"] = time.time()
-    except subprocess.TimeoutExpired:
+    except (OSError, subprocess.TimeoutExpired):
         pass
+
+
+def send_key(code, down):
+    if in_window():
+        window_input("key", code, down)
+    else:
+        subprocess.run(["ydotool", "key", f"{code}:{int(down)}"], capture_output=True, timeout=2)
 
 
 def hold_key(code, seconds):
@@ -471,16 +875,16 @@ def hold_key(code, seconds):
     if not sober_has_focus():
         return False
     try:
-        subprocess.run(["ydotool", "key", f"{code}:1"], capture_output=True, timeout=2)
+        send_key(code, True)
         time.sleep(seconds)
-    except subprocess.TimeoutExpired:
+    except (OSError, subprocess.TimeoutExpired):
         return False
     finally:
         for _ in range(3):
             try:
-                subprocess.run(["ydotool", "key", f"{code}:0"], capture_output=True, timeout=2)
+                send_key(code, False)
                 break
-            except subprocess.TimeoutExpired:
+            except (OSError, subprocess.TimeoutExpired):
                 pass
     INPUT["last"] = time.time()
     return True
@@ -488,10 +892,13 @@ def hold_key(code, seconds):
 
 def mouse_move(x, y, wheel=False):
     try:
-        subprocess.run(["ydotool", "mousemove", *(["-w"] if wheel else []), "--", str(x), str(y)],
-                       capture_output=True, timeout=2)
+        if in_window():
+            window_input("scroll", y) if wheel else window_input("move", x, y)
+        else:
+            subprocess.run(["ydotool", "mousemove", *(["-w"] if wheel else []), "--",
+                            str(x), str(y)], capture_output=True, timeout=2)
         INPUT["last"] = time.time()
-    except subprocess.TimeoutExpired:
+    except (OSError, subprocess.TimeoutExpired):
         pass
 
 
@@ -528,7 +935,7 @@ def set_position(args):
 
 
 def test_click():
-    if isolated():
+    if own_input():
         print("Isolated: holding left click on Roblox for 1 second.")
     else:
         print("Click into Roblox. In 3s the macro will hold left click on it for 1 second.")
@@ -581,7 +988,7 @@ class BellListener(threading.Thread):
     def __init__(self, level, show=False, source=None, on_event=None):
         super().__init__(daemon=True)
         self.level, self.show, self.on_event = level, show, on_event
-        self.source = source or ("fisch.monitor" if isolated() else "@DEFAULT_MONITOR@")
+        self.source = source or ("fisch.monitor" if private_audio() else "@DEFAULT_MONITOR@")
         self.last_jingle = 0.0
         self.last_boom = 0.0
 
@@ -1178,7 +1585,7 @@ class Recorder:
         self.out.mkdir(parents=True)
         self.start = time.time()
         self.log_file = open(self.out / "events.log", "w", buffering=1)
-        src = "fisch.monitor" if isolated() else "@DEFAULT_MONITOR@"
+        src = "fisch.monitor" if private_audio() else "@DEFAULT_MONITOR@"
         self.audio = subprocess.Popen(["parec", "-d", src, "--file-format=wav", "--rate=22050",
                                        "--channels=1", str(self.out / "audio.wav")])
         self.running = True
@@ -1391,8 +1798,11 @@ def fish(args, cfg):
 
     print("DISCLAIMER: try not to have a white or bright background behind the reel bar while")
     print("fishing. The bar is found by its white color, so a white background can confuse it.\n")
-    if isolated():
+    if private_audio():
         move_sober_audio("fisch")
+    if in_window():
+        print("Fishing in the game window. Use your mouse anywhere else, but keep it visible.")
+    elif isolated():
         print("Isolated: the macro uses its own seat, use your mouse anywhere.")
     else:
         print(f"Starting in {args.start_delay:.0f}s: click into the Roblox window now.")
@@ -1416,6 +1826,9 @@ def fish(args, cfg):
                     if bar:
                         fish_cols = np.nonzero(fish_mask(arr, fish_col, args.fish_tolerance, bar[2]))[0]
             except (subprocess.SubprocessError, OSError, ValueError):
+                if in_window() and not window_open():
+                    print("\nThe game window was closed.")
+                    break
                 time.sleep(0.2)
                 continue
             now = time.time()
@@ -1526,6 +1939,15 @@ def fish(args, cfg):
         rec.stop()
 
 
+def go_fishing(args, cfg):
+    try:
+        fish(args, cfg)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        if not in_window() or window_open():
+            raise
+        print("\nThe game window was closed.")
+
+
 HELP_TOP = """\
 Fisch auto-fisher: casts, shakes and reels for you.
 
@@ -1537,6 +1959,9 @@ commands:
   listen         show live rod-sound detection from the game audio
   isolate        macro gets its own input seat (Sway); add --mute to mute the game for you
   unisolate      undo isolate (or press Super+Shift+C)
+  window         open Roblox in its own window, so you can use your PC while it fishes
+                 (any desktop, needs Sway installed)
+  close-window   close that window and Roblox with it
   record         record screen + audio for --seconds, for troubleshooting
 
 saves (keep several setups and switch between them):
@@ -1567,7 +1992,7 @@ def build_parser():
             prog, max_help_position=30, width=90))
     p.add_argument("command", nargs="?", default="run", help=argparse.SUPPRESS,
                    choices=["run", "setup", "save", "load", "saves", "listen", "test-click",
-                            "isolate", "unisolate", "record", "position"])
+                            "isolate", "unisolate", "window", "close-window", "record", "position"])
     p.add_argument("name", nargs="?", help=argparse.SUPPRESS)
 
     g = p.add_argument_group("modes")
@@ -1575,8 +2000,9 @@ def build_parser():
                    help="ring the Jingle Star Rod bell while reeling")
     g.add_argument("-pinion", "--pinion", action="store_true",
                    help="catch the falling notes of the Pinion's Aria (no setup needed)")
-    g.add_argument("-perfect", "--perfect", action="store_true",
-                   help="get into position, then aim for perfect casts (look at the water first)")
+    g.add_argument("-perfect", "--perfect", action=argparse.BooleanOptionalAction, default=True,
+                   help="get into position, then aim for perfect casts (look at the water first); "
+                        "on unless you add --no-perfect")
     g.add_argument("--no-cast", action="store_true", help="don't auto-cast")
     g.add_argument("--no-shake", action="store_true", help="don't auto-shake")
     g.add_argument("--auto-area", action="store_true",
@@ -1634,7 +2060,14 @@ def build_parser():
     g.add_argument("--bell-level", type=float, default=80, metavar="N",
                    help="how loud the bell must be to count [80]")
     g.add_argument("--mute", action="store_true",
-                   help="isolate: mute the game for you (the macro still hears it)")
+                   help="isolate, window: mute the game for you (the macro still hears it)")
+    g.add_argument("--sensitivity", type=float, default=SENSITIVITY, metavar="N",
+                   help=f"window: mouse sensitivity for the camera [{SENSITIVITY}]; 1 = like normal")
+    g.add_argument("--scroll-speed", type=float, default=1.0, metavar="N",
+                   help="window: scroll wheel speed [1]")
+    g.add_argument("--window-size", metavar="WxH", help="window: size, for example 1280x720")
+    g.add_argument("--close-roblox", action="store_true",
+                   help="window: close a Roblox that's already running first")
     g.add_argument("--source", metavar="SRC", help="listen: audio source or .wav file")
     g.add_argument("--seconds", type=float, default=60, metavar="SEC", help="record: how long [60]")
     return p
@@ -1648,17 +2081,28 @@ def main():
     if args.name and args.command not in ("setup", "save", "load"):
         p.error(f"{args.command} doesn't take a name")
 
-    if args.mute and args.command != "isolate":
-        p.error("--mute only works with isolate: ./macro.py isolate --mute")
+    if args.mute and args.command not in ("isolate", "window"):
+        p.error("--mute only works with isolate and window: ./macro.py isolate --mute")
+    if args.window_size and not re.fullmatch(r"\d{3,4}x\d{3,4}", args.window_size):
+        p.error("--window-size looks like this: 1280x720")
+
+    # these act on the normal desktop
+    if args.command == "window":
+        return window_on(sensitivity=args.sensitivity, scroll=args.scroll_speed,
+                         size=args.window_size, mute=args.mute,
+                         close_roblox=args.close_roblox)
+    if args.command == "close-window":
+        return window_close()
+    if args.command == "isolate":
+        return isolate_on(args.mute)
+    if args.command == "unisolate":
+        return isolate_off()
+    use_window()
 
     if args.command == "record":
         record(args.seconds)
-    elif args.command == "isolate":
-        isolate_on(args.mute)
-    elif args.command == "unisolate":
-        isolate_off()
     elif args.command == "position":
-        if not isolated():
+        if not own_input():
             print(f"Starting in {args.start_delay:.0f}s: click into the Roblox window now.")
             time.sleep(args.start_delay)
         if set_position(args):
@@ -1685,7 +2129,7 @@ def main():
         cfg = load_config()
         if args.jingle and args.pinion:
             p.error("pick one: --jingle or --pinion")
-        fish(args, cfg)
+        go_fishing(args, cfg)
 
 
 if __name__ == "__main__":
