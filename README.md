@@ -9,6 +9,7 @@ It casts, shakes and reels for you. It reads the reel bar straight off the scree
 ## Features
 
 - **Auto-cast**: holds left click for a random 0.7–1.4 seconds.
+- **Perfect casts** (`--perfect`): zooms all the way in and back out so the camera is always in the same position, then watches the power meter and lets go at the green cap. Look at the water before you start it. If it can't get a perfect within 5 seconds, it lets go at a random time.
 - **Auto-shake**: spams Enter after each cast until the reel starts.
 - **Auto-reel**: reads the reel bar and steers your bar onto the fish, predicting the bar's momentum so it doesn't overshoot.
 - **Works on any monitor**: the reel area follows the Roblox window if you move or resize it.
@@ -33,11 +34,14 @@ It casts, shakes and reels for you. It reads the reel bar straight off the scree
 
 Casting, shaking and reeling work with **any rod**. Some rods also have a special ability during the reel, and each one needs its own support.
 
-The only unique rod supported right now is the **Jingle Star Rod** (`--jingle`). It rings the rod's bell on a steady rhythm while reeling, and listens to the game audio to check that the rings land.
+| Rod | Option | What it does |
+|---|---|---|
+| **Jingle Star Rod** | `--jingle` | Rings the rod's bell on a steady rhythm while reeling, and listens to the game audio to check that the rings land. |
+| **Pinion's Aria** | `--pinion` | Watches the falling notes and gets the bar under each one before it lands, staying as close to the fish as it can. Finds the reel by itself (no setup) and doesn't need sound. |
 
 ### Please add more rods!
 
-If you have other rods unlocked, **please add support for them!** I only have the Jingle Star Rod, so I can't add rods I don't own.
+If you have other rods unlocked, **please add support for them!** I only have the Jingle Star Rod and Pinion's Aria, so I can't add rods I don't own.
 
 - **Open an issue** with the rod's name, what its ability does, and what you see and hear when it triggers.
 - **Share a recording**: run `./macro.py record` while using the rod.
@@ -82,7 +86,6 @@ systemctl --user enable --now ydotool
 
 ```sh
 cd ~/fischmacro
-./macro.py setup          # one time: pick the reel bar area
 ./macro.py                # start fishing
 ```
 
@@ -92,7 +95,34 @@ cd ~/fischmacro
 
 ---
 
-## Setup (one time)
+## GUI
+
+```sh
+sudo pacman -S pyside6    # one time
+./gui.py
+```
+
+The first start downloads every rod's picture and stats from the [Fisch Wiki](https://fischipedia.org) (about 36 MB, saved in `wiki_data/`). When the game gets new rods, press **Update from wiki** in the settings.
+
+- Press **+ Add rods** and click the rods you have.
+- Click one of your rods to pick it, then set its enchants and options on the right. Everything saves by itself.
+- **Auto-detect rod** reads your rod and its enchants from the game's hotbar and picks it for you, adding it if needed. It checks every few seconds while the macro is stopped, and again when you press Start. The hotbar must be visible. It needs `sudo pacman -S tesseract tesseract-data-eng`.
+- The enchant menus only offer what fits that slot. Sovereign enchants take both slots, and picking one shows the affix menus.
+- What your enchants add is shown in gold next to each stat. Boosts that only count sometimes (weather, perfect catches) are listed under the enchants on the right instead.
+- Pinion's Aria and Jinglestar Rod use their special mode automatically.
+- A rod says **Customized** once you change one of its options.
+- **Delete rod** (or the Del key) takes a rod off your list. With no rods, an **Unset Rod** fishes with the default options.
+- The gear at the top right opens the settings: colors, and **Update from wiki**.
+- **Config file** switches between whole sets of rods and options (saved in `configs/`).
+- Press **Start**, then click into Roblox within 3 seconds. **Stop** ends it.
+
+Rod data and pictures are from the Official Fisch Wiki, [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). The font is Source Sans 3 (SIL Open Font License).
+
+---
+
+## Setup (optional)
+
+The macro finds the reel bar by itself at your first reel, and remembers it (`auto_box` in `reel_config.json`). You only need the steps below if it can't find it. An area you picked is used instead, unless you add `--auto-area` (the GUI has a checkbox for it).
 
 ```sh
 ./macro.py setup
@@ -141,8 +171,8 @@ Run `./macro.py --help` for the full list. In short:
 
 | Group | Options |
 |---|---|
-| Modes | `--jingle`, `--no-cast`, `--no-shake`, `--record` |
-| Casting | `--cast-min` [0.7], `--cast-max` [1.4], `--cast-delay` [0.5], `--recast-after` [20], `--afk-guard` [45], `--start-delay` [3] |
+| Modes | `--jingle`, `--pinion`, `--perfect`, `--no-cast`, `--no-shake`, `--auto-area`, `--record` |
+| Casting | `--cast-lead` [0.05], `--zoom` [8], `--tilt` [155], `--turn-time` [1.5], `--cast-min` [0.7], `--cast-max` [1.4], `--cast-delay` [0.5], `--recast-after` [20], `--afk-guard` [45], `--start-delay` [3] |
 | Shaking | `--shake-start` [0.25], `--shake-every` [0.15], `--shake-time` [15] |
 | Reeling | `--lead` [0.3], `--gain` [1.5], `--tap-every` [0.12], `--end-after` [1.5], `--fish-tolerance` [25] |
 | Audio / tools | `--bell-level` [80], `--mute`, `--source`, `--seconds` [60] |
@@ -175,6 +205,8 @@ The macro reads the screen, so keep the Roblox window visible on a monitor.
 | Problem | Fix |
 |---|---|
 | Doesn't cast | Run `./macro.py test-click`. In normal mode, click into Roblox during the countdown |
+| Casts aren't perfect | Late (past the cap): raise `--cast-lead`, for example to 0.08. Early: lower it to 0.02 |
+| `--perfect` camera position is off | Run `./macro.py position` and adjust `--zoom`, `--tilt` and `--turn-time` (1.5 is meant to be half a turn) |
 | Stuck on "waiting for a bite" | A cast didn't register (often the catch popup). Try `--cast-delay 1.5` |
 | Kicked for being AFK | The macro forces a cast if it sends no input for 45s (`--afk-guard`). If it still happens, run with `--record` and share the `events.log` |
 | Shake opens menus | Increase `--shake-start` or `--shake-every` |
@@ -191,6 +223,10 @@ The macro reads the screen, so keep the Roblox window visible on a monitor.
 | File | Purpose |
 |---|---|
 | `macro.py` | The program |
+| `gui.py` | The window for it |
+| `rodreader.py` | Reads your equipped rod from the game's hotbar |
+| `wiki.py` | Downloads rod pictures, stats and enchant colors for the GUI |
+| `wiki_data/`, `configs/` | Created by the GUI: downloaded data and your config files |
 | `reel_config.json` | Saved reel bar area |
 | `.isolate_state.json` | Marks that isolate mode is on |
 | `recordings/` | Created by `record` / `--record` |

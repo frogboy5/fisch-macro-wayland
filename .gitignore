@@ -2,3 +2,5 @@ __pycache__/
 reel_config.json
 recordings/
 .isolate_state.json
+wiki_data/
+configs/

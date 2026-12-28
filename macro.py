@@ -415,6 +415,7 @@ def aim_at_game():
 
 
 KEY_ENTER = 28
+KEY_LEFT = 105  # turns the Roblox camera
 INPUT = {"last": time.time()}
 
 
@@ -441,6 +442,67 @@ def press_key(code):
         INPUT["last"] = time.time()
     except subprocess.TimeoutExpired:
         pass
+
+
+def hold_key(code, seconds):
+    """Hold a key down, always letting go again. False if Roblox doesn't have focus."""
+    if not sober_has_focus():
+        return False
+    try:
+        subprocess.run(["ydotool", "key", f"{code}:1"], capture_output=True, timeout=2)
+        time.sleep(seconds)
+    except subprocess.TimeoutExpired:
+        return False
+    finally:
+        for _ in range(3):
+            try:
+                subprocess.run(["ydotool", "key", f"{code}:0"], capture_output=True, timeout=2)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+    INPUT["last"] = time.time()
+    return True
+
+
+def mouse_move(x, y, wheel=False):
+    try:
+        subprocess.run(["ydotool", "mousemove", *(["-w"] if wheel else []), "--", str(x), str(y)],
+                       capture_output=True, timeout=2)
+        INPUT["last"] = time.time()
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def set_position(args):
+    """Put the camera in the same spot every time: zoom all the way in, which makes the character
+    face where you're looking, look straight down, tilt back up a set amount, zoom out a set
+    amount, then turn half way round to see the character's front."""
+    aim_at_game()
+    time.sleep(0.1)
+    if not sober_has_focus():
+        print("\n  Couldn't get into position: Roblox doesn't have focus.")
+        return False
+    for _ in range(30):
+        mouse_move(0, 1, wheel=True)
+        time.sleep(0.02)
+    time.sleep(0.5)
+    # looking down stops at a limit, so this always ends at the same angle
+    for _ in range(20):
+        mouse_move(0, 40)
+        time.sleep(0.01)
+    time.sleep(0.1)
+    for _ in range(round(args.tilt / 5)):
+        mouse_move(0, -5)
+        time.sleep(0.01)
+    time.sleep(0.2)
+    for _ in range(args.zoom):
+        mouse_move(0, -1, wheel=True)
+        time.sleep(0.05)
+    time.sleep(0.5)
+    aim_at_game()
+    done = hold_key(KEY_LEFT, args.turn_time)
+    time.sleep(0.3)
+    return done
 
 
 def test_click():
@@ -618,6 +680,10 @@ class TapDriver(threading.Thread):
                 time.sleep(0.005)
                 continue
             started = True
+            if d <= 0:
+                self.mouse.set(False)
+                time.sleep(0.005)
+                continue
             t0 = time.time()
             self.mouse.set(True)
             if d >= 1:
@@ -627,6 +693,460 @@ class TapDriver(threading.Thread):
             time.sleep(every * d)
             self.mouse.set(False)
             time.sleep(max(every * (1 - d) / 2, t0 + every - time.time()))
+
+
+def spans(mask, gap=1):
+    """Start/end pairs of the True stretches in a row, joining holes smaller than gap."""
+    i = np.nonzero(mask)[0]
+    if not len(i):
+        return []
+    cut = np.nonzero(np.diff(i) > gap)[0]
+    return [(int(a), int(b) + 1) for a, b in zip(i[np.r_[0, cut + 1]], i[np.r_[cut, len(i) - 1]])]
+
+
+SEARCH = (0.2, 0.7, 0.6, 0.27)  # where a reel bar can be, as parts of the Roblox window
+
+
+def find_reel(arr, win_w, brown=False):
+    """Find the reel track in a picture of the SEARCH part of the Roblox window: a dark strip,
+    exactly centered, with a thick white bar in it (or brown, if asked). Returns (left, top, right, bottom) or None."""
+    bright, dark = bright_mask(arr, brown), arr.max(axis=2) < 80
+    gap, mid = max(3, round(win_w * 0.02)), arr.shape[1] / 2
+    groups = []
+    for y in range(0, arr.shape[0], 2):
+        runs = spans(bright[y], gap)  # joins the arrows and the fish line inside the bar
+        if not runs:
+            continue
+        x0, x1 = max(runs, key=lambda s: s[1] - s[0])
+        if x1 - x0 < 0.02 * win_w:
+            continue
+        ok = dark[y].copy()
+        ok[x0:x1] = True
+        a, b = next(s for s in spans(ok, gap) if s[0] <= x0 < s[1])
+        last = groups[-1][-1] if groups else None
+        if last and y - last[0] <= 4 and abs(x0 - last[1]) + abs(x1 - last[2]) < 0.012 * win_w:
+            groups[-1].append((y, x0, x1, a, b))
+        else:
+            groups.append([(y, x0, x1, a, b)])
+    for g in groups:
+        rows = np.array(g)
+        top, bottom = int(rows[0, 0]), int(rows[-1, 0]) + 2
+        tall = bottom - top
+        x0, x1 = np.median(rows[:, 1:3], axis=0)
+        # the rows in the middle of the bar run through the track
+        a, b = np.median(rows[len(rows) // 4:max(1, len(rows) * 3 // 4), 3:], axis=0)
+        if not (0.2 * win_w < b - a < 0.58 * win_w and abs((a + b) / 2 - mid) < 0.015 * win_w):
+            # dark scenery hides the ends of the track: go by the bar's height instead
+            if not 0.013 * win_w < tall < 0.032 * win_w:
+                continue
+            half = 9.5 * tall
+            if a > mid - half * 0.97 or b < mid + half * 0.97:
+                continue
+            a, b = mid - half, mid + half
+        size = b - a
+        if (0.03 * size < tall < 0.09 * size and 0.05 * size < x1 - x0 < 0.95 * size
+                and x0 > a - gap and x1 < b + gap):
+            return int(a), top, int(b), bottom
+    return None
+
+
+class ReelFinder:
+    """Finds the reel area by itself. The bar has to sit still for a moment to start with; after each
+    reel the area is set to the middle of everything measured during it. It never changes
+    during a reel, since that would shift the positions the steering works with."""
+
+    def __init__(self):
+        self.box = self.last = None
+        self.next, self.window = 0.0, False
+        self.seen = 0.0  # when a reel bar was last found
+        self.hits, self.still = [], 0.0
+
+    def differs(self, new, limit):
+        return not self.box or max(abs(p - q) for p, q in zip(new, self.box)) > limit
+
+    def reel_over(self):
+        """True when what was measured during the reel changes the area."""
+        hits, self.hits = self.hits, []
+        if len(hits) < 5:
+            return False
+        new = [float(v) for v in np.median(hits, axis=0)]
+        if not self.differs(new, 0.006):
+            return False
+        self.box = new
+        return True
+
+    def look(self, reeling):
+        """Search the screen. True when the area was found or has moved."""
+        if time.time() < self.next:
+            return False
+        r = sober_rect()
+        if not r:
+            if not self.window:
+                sys.exit("Couldn't find the Roblox (Sober) window.")
+            return False
+        self.window = True
+        w, h = r["width"], r["height"]
+        x, y, sw, sh = (round(p * q) for p, q in zip(SEARCH, (w, h, w, h)))
+        arr = np.asarray(grab(f"{r['x'] + x},{r['y'] + y} {sw}x{sh}"))
+        hit = find_reel(arr, w)
+        if reeling and not hit and find_reel(arr, w, brown=True):
+            self.seen = time.time()  # the bar is brown while the fish is outside it
+        # once the area is known, only look now and then whether it moved
+        self.next = time.time() + (0.3 if self.box or reeling else 0.0)
+        if not hit:
+            self.last = None
+            return False
+        self.seen = time.time()
+        left, top, right, bottom = hit
+        new = [(x + left) / w, (y + top) / h, (right - left) / w, (bottom - top) / h]
+        if not self.last or max(abs(p - q) for p, q in zip(new, self.last)) > 0.006:
+            self.last, self.still = new, time.time()  # it slides in when a reel starts
+        if reeling:
+            self.hits.append(new)
+            return False
+        if time.time() - self.still < 0.25 or not self.differs(new, 0.03):
+            return False
+        self.box = new
+        return True
+
+
+def pinion_track(arr):
+    """Find the Pinion's Aria reel track (a long, light, centered strip) in a picture of the
+    Roblox window. Returns (left, right, top, bottom) or None."""
+    h, w = arr.shape[:2]
+    y0 = int(h * 0.7)
+    light = arr[y0:].min(axis=2) > 100
+    rows = {}
+    for y in range(0, light.shape[0], 2):
+        for a, b in spans(light[y], max(4, w // 50)):
+            if 0.3 * w < b - a < 0.6 * w and abs((a + b) / 2 - w / 2) < 0.03 * w:
+                rows[y] = (a, b)
+    for a, b in spans(np.isin(np.arange(light.shape[0]), list(rows)), 2):
+        ends = np.array([rows[y] for y in range(a, b) if y in rows])
+        left, right = np.median(ends, axis=0).astype(int)
+        if 0.025 < (b - a) / (right - left) < 0.075:
+            # step along the track's own middle to get exact top and bottom rows
+            strip = light[max(0, a - 6):b + 6, left:right].mean(axis=1) > 0.85
+            hit = np.nonzero(strip)[0]
+            if len(hit):
+                top = y0 + max(0, a - 6)
+                return int(left), int(right), top + int(hit[0]), top + int(hit[-1]) + 1
+    return None
+
+
+def pinion_read(arr, track):
+    """Read bar, fish and notes from a picture of the Roblox window.
+    Returns None if the reel isn't on screen, else (bar, fish, notes):
+    bar = (left, right) or None, fish = x or None, notes = [(x, bottom y), ...]."""
+    left, right, top, bottom = track
+    w, th = right - left, bottom - top
+    lo, hi = max(0, left - w // 40), right + w // 40
+    mid = arr[(top + bottom) // 2, left + w // 100:right - w // 100]
+    if (mid.min(axis=1) > 100).mean() < 0.9:
+        return None
+
+    # the bar is taller than the track, so its bright outline sticks out above and below
+    out = max(2, round(th * 0.2))
+    above = arr[top - out:top - 1, lo:hi].max(axis=(0, 2)) > 185
+    below = arr[bottom + 1:bottom + out, lo:hi].max(axis=(0, 2)) > 185
+    parts = [s for s in spans(above & below, w // 40) if s[1] - s[0] > 0.1 * w]
+    bar = max(parts, key=lambda s: s[1] - s[0]) if parts else None
+    bar = (bar[0] + lo, bar[1] + lo) if bar else None
+
+    # the fish line is taller still: purple below the bar, cyan above it
+    def line(rows, test):
+        c = rows.astype(np.int16).mean(axis=0)
+        hit = [s for s in spans(test(c[:, 0], c[:, 1], c[:, 2]), 2)
+               if 0.004 * w < s[1] - s[0] < 0.025 * w]
+        return sum(hit[0]) / 2 + lo if len(hit) == 1 else None
+    fish = line(arr[bottom + round(th * 0.26):bottom + round(th * 0.38), lo:hi],
+                lambda r, g, b: (b > 170) & (b - g > 40))
+    if fish is None:
+        fish = line(arr[top - round(th * 0.42):top - round(th * 0.28), lo:hi],
+                    lambda r, g, b: (r < 140) & (g > 200) & (b > 230))
+
+    # every other pixel is plenty for the notes, unless the window is small
+    step = 2 if w > 1000 else 1
+    c = arr[:top - round(th * 0.14):step, lo:hi:step].astype(np.int16)
+    r, g, b = c[..., 0], c[..., 1], c[..., 2]
+    m = (b > 225) & (r > 150) & (r < 225) & (g > 170) & (b - r > 25)
+    u = w / step
+    notes = []
+    stem = 2 if u > 500 else 1  # a note's stem is only one pixel wide in a small window
+    for y0, y1 in spans(m.sum(axis=1) >= stem, 3):
+        for x0, x1 in spans(m[y0:y1].any(axis=0), max(2, round(0.015 * u))):
+            ys = np.nonzero(m[y0:y1, x0:x1].any(axis=1))[0]
+            tall, wide = ys[-1] - ys[0] + 1, x1 - x0
+            if (0.035 * u < tall < 0.12 * u and 0.015 * u < wide < 0.1 * u
+                    and m[y0:y1, x0:x1].sum() > 0.00022 * u * u):
+                notes.append(((x0 + x1) * step // 2 + lo, step * int(y0 + ys[-1] + 1)))
+    return bar, fish, notes
+
+
+class PinionPilot:
+    """Follows the falling notes of the Pinion's Aria and picks where the bar should go."""
+
+    GRACE = 0.12  # keep covering a note this long after it touches down
+
+    def __init__(self, log=lambda msg: None):
+        self.log = log
+        self.rect = self.crop = self.track = self.last = None
+        self.checked = self.searched = 0.0
+        self.reset()
+
+    def reset(self):
+        self.falling = []
+        self.caught = self.missed = 0
+        self.fish = None
+        self.x = self.v = self.at = 0.0
+        self.duty = 0.5
+
+    def look(self):
+        """Capture the game and read the reel. None = no reel on screen."""
+        now = time.time()
+        if now - self.checked > 1.0:
+            self.checked = now
+            r = sober_rect()
+            if not r:
+                sys.exit("Couldn't find the Roblox (Sober) window.")
+            if r != self.rect:
+                self.rect, self.track = r, None
+        seen = None
+        if self.track:
+            x, w, h = self.crop
+            arr = np.asarray(grab(f"{self.rect['x'] + x},{self.rect['y']} {w}x{h}"))
+            seen = pinion_read(arr, self.track)
+        if seen is None and now - self.searched > (1.0 if self.track else 0.1):
+            self.searched = now
+            r = self.rect
+            arr = np.asarray(grab(f"{r['x']},{r['y']} {r['width']}x{r['height']}"))
+            seen = self.find(arr)
+        return seen
+
+    def find(self, arr):
+        """Find the reel in a picture of the whole window, and remember the part around it so
+        later captures are small and fast."""
+        track = pinion_track(arr)
+        # the reel slides into place when it appears: wait until it has stopped moving
+        still = track and self.last and max(abs(a - b) for a, b in zip(track, self.last)) <= 1
+        self.last = track
+        if not still:
+            return None
+        left, right, top, bottom = track
+        x = max(0, left - (right - left) // 20)
+        w = min(arr.shape[1], right + (right - left) // 20) - x
+        h = min(arr.shape[0], bottom + (bottom - top))
+        self.crop, self.track = (x, w, h), (left - x, right - x, top, bottom)
+        return pinion_read(arr[:h, x:x + w], self.track)
+
+    def target(self, seen, now):
+        """Where the middle of the bar should be."""
+        bar, fish, notes = seen
+        left, right, top, _ = self.track
+        w = right - left
+        center, half = (bar[0] + bar[1]) / 2, (bar[1] - bar[0]) / 2
+        if fish is not None:
+            self.fish = fish
+        for x, y in notes:
+            for n in self.falling:
+                if abs(n["x"] - x) < 0.015 * w and y >= n["y"] - 2:
+                    if now > n["t"]:
+                        n["v"] = 0.5 * n["v"] + 0.5 * (y - n["y"]) / (now - n["t"])
+                    n["y"], n["t"], n["seen"] = y, now, n["seen"] + 1
+                    break
+            else:
+                self.falling.append({"x": x, "y": y, "t": now, "v": 0.0, "seen": 1, "start": y})
+        coming = []
+        for n in list(self.falling):
+            # real notes fall from the top; the glowing bird on the fish line doesn't
+            real = n["seen"] >= 3 and n["y"] - n["start"] > 0.02 * w and n["start"] < top / 2
+            land = n["t"] + max(0, top - n["y"]) / max(n["v"], 0.3 * w)
+            if real and now > land and not n.get("done"):
+                n["done"] = True
+                hit = bar[0] <= n["x"] <= bar[1]
+                self.caught += hit
+                self.missed += not hit
+                self.log(f"note {'caught' if hit else 'MISSED'} x={n['x']} bar={bar}")
+            if now > max(land, n["t"]) + self.GRACE or (not real and now - n["t"] > 0.3):
+                self.falling.remove(n)
+            elif real:
+                coming.append((land, n["x"]))
+        coming.sort()
+
+        # Allowed middle positions: must cover the first note, then the next one if possible.
+        lo, hi = left + half, right - half
+        reach = max(0.0, half - 0.07 * w)
+        for _, x in coming:
+            a, b = max(lo, x - reach), min(hi, x + reach)
+            if a > b:
+                if lo > left + half or hi < right - half:
+                    # can't cover both: cover the first, leaning toward the next
+                    lo = hi = lo if x < lo else hi
+                    break
+                a = b = min(max(x, left + half), right - half)
+            lo, hi = a, b
+        want = self.fish if self.fish is not None else center
+        return min(max(want, lo), hi)
+
+    def steer(self, seen, looked, now, args):
+        """Returns (aim, duty). duty = how much to hold the click: 1 = always, 0 = never.
+        The bar drifts with a lot of momentum and the picture is always a little old, so this
+        keeps a model of the bar: we know how much we've been holding, so we know how it moves."""
+        aim = self.target(seen, looked)
+        left, right = self.track[:2]
+        w, bar = right - left, seen[0]
+        x, half, acc = (bar[0] + bar[1]) / 2, (bar[1] - bar[0]) / 2, args.pinion_accel * (right - left)
+
+        def ahead(pos, vel, dt):
+            push = acc * (2 * self.duty - 1)
+            pos, vel = pos + vel * dt + push * dt * dt / 2, vel + push * dt
+            if pos <= left + half:
+                return left + half, max(0.0, vel)
+            if pos >= right - half:
+                return right - half, min(0.0, vel)
+            return pos, vel
+
+        dt = looked - self.at
+        if 0 < dt < 0.3:
+            px, pv = ahead(self.x, self.v, dt)
+            off = x - px
+            self.x, self.v = px + 0.8 * off, pv + 0.35 * off / max(dt, 0.02)
+        else:
+            self.x, self.v = x, 0.0
+        self.at = looked
+
+        # where the bar will be by the time the click lands
+        px, pv = ahead(self.x, self.v, now - looked + args.pinion_lead)
+        err = aim - px
+        # fastest speed that can still stop in time
+        speed = np.sign(err) * min(6 * abs(err), (1.4 * acc * abs(err)) ** 0.5)
+        self.duty = float(np.clip(0.5 + args.pinion_gain * (speed - pv) / (2 * acc), 0, 1))
+        return aim, self.duty
+
+
+class CastMeter:
+    """Reads the power meter beside your character while a cast charges: a thin white column with
+    black edges that fills up to a small green cap. Letting go right at the cap is a perfect cast.
+    The fill speed is different every cast, so it is measured live instead of using a fixed hold."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.lock = None  # (x, bottom, cap) once the whole meter has been seen
+        self.aim = 1.05   # the top of the green cap; 1.0 is where the cap starts
+        self.samples = []
+        self.first, self.still = None, 0  # level when locked, looks since then without moving
+        self.ignore = []  # columns that looked like a meter but never moved
+        self.speed = 0.0
+
+    @staticmethod
+    def region(r):
+        # both sides of the character: the meter swaps sides depending on where you look
+        cx, h = r["x"] + r["width"] // 2, r["height"]
+        half = min(r["width"] // 2, round(0.3 * h))
+        return f"{cx - half},{r['y'] + round(0.35 * h)} {2 * half}x{round(0.4 * h)}"
+
+    def read(self, arr):
+        """How full the meter is (0 to 1), or None if it isn't there."""
+        left_edge = max(0, self.lock[0] - 20) if self.lock else 0
+        if self.lock:  # only the part around the meter matters now, which is much faster
+            arr = arr[:, left_edge:self.lock[0] + 21]
+        a = arr.astype(np.int16)
+        r, g, b = a[..., 0], a[..., 1], a[..., 2]
+        black = a.max(axis=2) < 45
+        white = (r > 225) & (g > 225) & (b > 200) & (abs(r - g) < 14) & (r >= b)
+        left, right = np.zeros_like(black), np.zeros_like(black)
+        for d in range(1, max(5, arr.shape[0] // 90) + 1):
+            left[:, d:] |= black[:, :-d]
+            right[:, :-d] |= black[:, d:]
+        edged = left & right
+        fill = white & edged
+        # a shadow can dim the top of the meter, so the fill may continue as grey
+        grey = (r > 120) & (abs(r - g) < 8) & (r - b >= 0) & (r - b < 20) & edged
+        cols = np.nonzero(fill.sum(axis=0) >= 5)[0]
+        if self.lock:
+            cols = cols[abs(cols + left_edge - self.lock[0]) <= 6]
+        for x in self.ignore:
+            cols = cols[abs(cols + left_edge - x) > 12]
+        green = (g > 110) & (g - r > 40) & (g - b > 40)
+        best = None
+        for x in cols:
+            d = np.diff(np.concatenate([[0], fill[:, x].astype(np.int8), [0]]))
+            starts, ends = np.nonzero(d == 1)[0], np.nonzero(d == -1)[0]
+            i = int(np.argmax(ends - starts))
+            top, bottom = int(starts[i]), int(ends[i])
+            if bottom - top < 5 or (best and bottom - top <= best[2] - best[1]):
+                continue
+            if self.lock:
+                if abs(bottom - self.lock[1]) > 8:
+                    continue
+                cap = self.lock[2] + bottom - self.lock[1]
+                while top > cap and grey[top - 1, x]:
+                    top -= 1
+            else:
+                caps = np.nonzero(green[:top, max(0, x - 1):x + 2].any(axis=1))[0]
+                if not len(caps):
+                    continue
+                cap = int(caps[-1]) + 1
+                tall = bottom - cap
+                if not 0.08 * arr.shape[0] < tall < 0.8 * arr.shape[0]:
+                    continue
+                while top > cap and grey[top - 1, x]:
+                    top -= 1
+                if top > cap and edged[cap:top, x].mean() < 0.7:
+                    continue
+                # Straight black edges and a small cap, so the mouse pointer can't pass for a meter
+                reach = max(5, arr.shape[0] // 90) + 1
+                sides = black[cap:bottom, max(0, x - reach):x + reach + 1].mean(axis=0)
+                mid = x - max(0, x - reach)
+                if sides[:mid].max(initial=0) < 0.8 or sides[mid + 1:].max(initial=0) < 0.8:
+                    continue
+                wide = green[max(0, cap - 3):cap, max(0, x - 20):x + 21].any(axis=0).sum()
+                high = green[max(0, cap - tall // 4):cap, x].sum()
+                if wide > 0.2 * tall or high > 0.15 * tall:
+                    continue
+            best = (int(x), top, bottom, cap)
+        if not best:
+            return None
+        x, top, bottom, cap = best
+        if not self.lock:
+            self.lock = (x, bottom, cap)
+            edge = cap
+            while edge > 0 and green[edge - 1, max(0, x - 1):x + 2].any():
+                edge -= 1
+            self.aim = 1 + min(0.1, (cap - edge) / (bottom - cap))
+        level = min(1.0, (bottom - top) / (bottom - cap))
+        if self.first is None:
+            self.first = level
+        if self.still is not None:
+            self.still = self.still + 1 if abs(level - self.first) < 0.05 else None
+            if self.still and self.still >= 8:
+                self.ignore.append(self.lock[0])
+                self.lock, self.first, self.still, self.samples = None, None, 0, []
+                return None
+        return level
+
+    def add(self, level, when):
+        full = self.full_at()
+        if full and len(self.samples) >= 6:
+            # far behind a steady fill: something is covering the meter, so skip this reading
+            expected = self.aim - (full - when) * self.speed
+            if expected < 0.99 and level < expected - 0.04:
+                return
+        self.samples.append((when, level))
+
+    def full_at(self):
+        """When the fill will reach the top of the cap, or None if it's falling or not known yet."""
+        pts = np.array([p for p in self.samples[-8:] if p[1] < 0.99])
+        if len(pts) < 4 or (np.diff(pts[:, 1]) < -0.005).any():
+            return None
+        t = pts[:, 0] - pts[-1, 0]
+        speed, level = np.polyfit(t, pts[:, 1], 1)
+        if speed < 0.3:
+            return None
+        self.speed = speed
+        return pts[-1, 0] + (self.aim - level) / speed
 
 
 class Recorder:
@@ -688,13 +1208,49 @@ def fish(args, cfg):
     mouse = Mouse()
     fish_col = FISH_COLOR
     box = {"geom": None, "checked": 0.0}
+    known = cfg.get("reel_box") or cfg.get("auto_box")
+    finder = ReelFinder() if not args.pinion and (args.auto_area or not known) else None
+
+    def search(reel_over=False):
+        """Look for the reel area. A saved area keeps working until a better one is found."""
+        if finder and (finder.reel_over() if reel_over else finder.look(state["reeling"])):
+            box["checked"] = 0.0
+            save = load_config()
+            save["auto_box"] = finder.box
+            CONFIG.write_text(json.dumps(save, indent=2))
+            rec.log(f"reel area found: {[round(v, 4) for v in finder.box]}")
+            print(f"\r{'Found the reel area.':70}")
+
+    def look_for_bar():
+        """(bar, picture of the reel area). The bar is None if there's no reel."""
+        search()
+        if not (known or finder and finder.box):
+            return None, None
+        arr = np.asarray(grab(region()))
+        bar = find_bar(arr, brown=state["reeling"])
+        if not finder:
+            return bar, arr
+        # Snow and other white scenery look like the bar too. A reel is only believed if the
+        # finder sees a real one, or if the white wasn't already there after casting.
+        sure = time.time() - finder.seen < 0.7
+        if state["reeling"]:
+            state["sure"] = state["sure"] or sure
+            if state["sure"] and time.time() - finder.seen > 2.5:
+                bar = None  # the reel is long gone, this is scenery
+        else:
+            state["sure"] = sure
+            if bar is None:
+                state["clear"] = True
+            elif not (sure or state["clear"]):
+                bar = None
+        return bar, arr
 
     def region():
         if time.time() - box["checked"] > 1.0:
             box["checked"] = time.time()
             r = sober_rect()
             if r:
-                fx, fy, fw, fh = cfg["reel_box"]
+                fx, fy, fw, fh = finder and finder.box or known
                 # Search a taller strip than the saved box, so the bar is found even if the
                 # window size changed and Roblox moved it up or down a little.
                 pad = max(fh, 0.05) * r["height"]
@@ -705,7 +1261,10 @@ def fish(args, cfg):
         if not box["geom"]:
             sys.exit("Couldn't find the Roblox (Sober) window.")
         return box["geom"]
-    state = {"reeling": False, "last_seen": 0.0, "hits": 0}
+    state = {"reeling": False, "last_seen": 0.0, "hits": 0, "clear": False, "sure": False}
+
+    pilot = PinionPilot(rec.log) if args.pinion else None
+    meter = CastMeter()
 
     driver = tapper = None
     if args.jingle:
@@ -714,7 +1273,7 @@ def fish(args, cfg):
         driver = BeatDriver(mouse, BEAT, ear)
         driver.start()
     else:
-        tapper = TapDriver(mouse, args.tap_every)
+        tapper = TapDriver(mouse, args.tap_every or (0.06 if pilot else 0.12))
         tapper.start()
 
     shake = {"on": False, "until": 0.0, "next": 0.0}
@@ -725,22 +1284,82 @@ def fish(args, cfg):
     def reel_visible():
         if time.time() - state["last_seen"] < 0.5:
             return True
-        return find_bar(np.asarray(grab(region()))) is not None
+        if pilot:
+            return pilot.look() is not None
+        return look_for_bar()[0] is not None
+
+    view = {"tries": 0, "ok": False}
+
+    def fix_position():
+        """The meter is left of the character when the camera sees its front. If the last cast had
+        it on the right, turn around (at most twice, so it can't spin forever)."""
+        if view["ok"] or not meter.lock or meter.still is not None or view["tries"] >= 2:
+            return
+        r = sober_rect()
+        if not r:
+            return
+        middle = int(meter.region(r).split(" ")[1].split("x")[0]) / 2
+        if meter.lock[0] < middle:
+            view["ok"] = True
+            return
+        view["tries"] += 1
+        rec.log("position: meter is on the right, turning around")
+        hold_key(KEY_LEFT, args.turn_time)
+        time.sleep(0.3)
+
+    def perfect_hold(start):
+        """Wait until it's time to let go for a perfect cast. False if there's no meter to read."""
+        meter.reset()
+        r = sober_rect()
+        if not r:
+            return False
+        geom, seen_at = meter.region(r), None
+        while time.time() - start < 5:
+            looked = time.time()
+            try:
+                level = meter.read(np.asarray(grab(geom)))
+            except (subprocess.SubprocessError, OSError, ValueError):
+                level = None
+            now = time.time()
+            if level is None:
+                if now - (seen_at or start) > (0.4 if seen_at else 0.6):
+                    rec.log("perfect cast: " + ("lost the meter" if seen_at else "no meter found"))
+                    return False
+            else:
+                seen_at = now
+                meter.add(level, looked)
+                rec.log(f"cast meter {level:.3f}")
+            full = meter.full_at()
+            if full is None:
+                continue
+            wait = full - args.cast_lead - now
+            # let go now if the next look would come back too late
+            if -0.03 < wait < 1.5 * (now - looked):
+                time.sleep(max(0.0, wait))
+                rec.log(f"perfect cast: letting go, last level {meter.samples[-1][1]:.3f}, full in {full - now:.3f}s")
+                return True
+        rec.log("perfect cast: gave up after 5s, letting go at a random time")
+        time.sleep(random.uniform(0, 0.5))
+        return True
 
     def cast():
+        state["clear"] = False
         if reel_visible():
             rec.log("cast skipped: reel bar already on screen")
             print(f"\r{'Not casting: something white is where the reel bar goes.':70}")
             return time.time() - args.recast_after / 2
+        if args.perfect:
+            fix_position()
         print(f"\r{'Casting...':70}", end="", flush=True)
         mouse.set(True)
         start = time.time()
         hold = random.uniform(args.cast_min, args.cast_max)
-        while time.time() - start < hold:
-            if reel_visible():
-                rec.log("cast aborted: reel appeared")
-                break
-            time.sleep(0.03)
+        if not (args.perfect and perfect_hold(start)):
+            while time.time() - start < hold:
+                if reel_visible():
+                    rec.log("cast aborted: reel appeared")
+                    break
+                time.sleep(0.03)
         mouse.set(False)
         if not args.no_shake and not reel_visible():
             t = time.time()
@@ -756,20 +1375,32 @@ def fish(args, cfg):
     else:
         print(f"Starting in {args.start_delay:.0f}s: click into the Roblox window now.")
         time.sleep(args.start_delay)
+    if args.perfect and not args.no_cast and not reel_visible():
+        print(f"\r{'Getting into position...':70}", end="", flush=True)
+        rec.log("position: set" if set_position(args) else "position: failed")
     last_cast = cast() if not args.no_cast else time.time()
     last_seen, prev_bar, reel_start, cast_at, vel = 0.0, None, 0.0, 0.0, 0.0
 
     try:
         while True:
+            seen, fish_cols = None, np.array([])
+            looked = time.time()
             try:
-                arr = np.asarray(grab(region()))
+                if pilot:
+                    seen = pilot.look()
+                    bar = seen[0] if seen else None
+                else:
+                    bar, arr = look_for_bar()
+                    if bar:
+                        fish_cols = np.nonzero(fish_mask(arr, fish_col, args.fish_tolerance, bar[2]))[0]
             except (subprocess.SubprocessError, OSError, ValueError):
                 time.sleep(0.2)
                 continue
-            bar = find_bar(arr, brown=state["reeling"])
-            fish_cols = (np.nonzero(fish_mask(arr, fish_col, args.fish_tolerance, bar[2]))[0]
-                         if bar else np.array([]))
             now = time.time()
+            if seen and not bar and state["reeling"]:
+                last_seen = state["last_seen"] = now  # reel is there, bar hidden for a moment
+                time.sleep(0.005)
+                continue
 
             state["hits"] = state["hits"] + 1 if bar else 0
             if bar and not state["reeling"] and state["hits"] < 2:
@@ -790,7 +1421,9 @@ def fish(args, cfg):
                     dt = max(1e-3, now - prev_bar[1])
                     vel = 0.6 * vel + 0.4 * (center - prev_bar[0]) / dt
                 prev_bar = (center, now)
-                if len(fish_cols):
+                if pilot:
+                    target, duty = pilot.steer(seen, looked, now, args)
+                elif len(fish_cols):
                     target = float(np.median(fish_cols))
                 else:
                     target = center
@@ -799,7 +1432,11 @@ def fish(args, cfg):
                     width = max(1, bar[1] - bar[0])
                     driver.duty = float(np.clip(0.5 + args.gain * error / width, 0.25, 0.95))
                     info = f"reeling: fish {target:5.0f} bar {center:5.0f} | {driver.status}"
-                elif now - reel_start < START_HOLD:
+                elif pilot:
+                    tapper.duty = duty
+                    info = (f"reeling: aim {target:5.0f} bar {center:5.0f} | "
+                            f"notes: {pilot.caught} caught, {pilot.missed} missed")
+                elif not pilot and now - reel_start < START_HOLD:
                     tapper.duty = 1.0
                     info = "reeling: starting hold"
                 else:
@@ -815,8 +1452,13 @@ def fish(args, cfg):
                 mouse.set(False)
                 gone = now - last_seen
                 if state["reeling"] and gone > args.end_after:
-                    state["reeling"] = False
+                    state["reeling"] = state["clear"] = False
                     rec.log("reel ended")
+                    search(reel_over=True)
+                    if pilot:
+                        rec.log(f"notes: {pilot.caught} caught, {pilot.missed} missed")
+                        print(f"\r{f'Reel over. Notes: {pilot.caught} caught, {pilot.missed} missed':75}")
+                        pilot.reset()
                     if not args.no_cast:
                         cast_at = now + args.cast_delay
                 elif cast_at and now >= cast_at:
@@ -869,6 +1511,7 @@ commands:
   (none) / run   start fishing
   setup          pick the reel bar area (screen freezes while you drag)
   test-click     hold left click on Roblox for 1s, to check clicks work
+  position       only set the camera position for perfect casts, to check it
   listen         show live rod-sound detection from the game audio
   isolate        macro gets its own input seat (Sway); add --mute to mute the game for you
   unisolate      undo isolate (or press Super+Shift+C)
@@ -894,7 +1537,7 @@ times are in seconds; [default] is shown in brackets.
 """
 
 
-def main():
+def build_parser():
     p = argparse.ArgumentParser(
         prog="./macro.py", usage="%(prog)s [command] [name] [options]",
         description=HELP_TOP, epilog=HELP_BOTTOM,
@@ -902,19 +1545,33 @@ def main():
             prog, max_help_position=30, width=90))
     p.add_argument("command", nargs="?", default="run", help=argparse.SUPPRESS,
                    choices=["run", "setup", "save", "load", "saves", "listen", "test-click",
-                            "isolate", "unisolate", "record"])
+                            "isolate", "unisolate", "record", "position"])
     p.add_argument("name", nargs="?", help=argparse.SUPPRESS)
 
     g = p.add_argument_group("modes")
     g.add_argument("-jingle", "--jingle", action="store_true",
                    help="ring the Jingle Star Rod bell while reeling")
+    g.add_argument("-pinion", "--pinion", action="store_true",
+                   help="catch the falling notes of the Pinion's Aria (no setup needed)")
+    g.add_argument("-perfect", "--perfect", action="store_true",
+                   help="get into position, then aim for perfect casts (look at the water first)")
     g.add_argument("--no-cast", action="store_true", help="don't auto-cast")
     g.add_argument("--no-shake", action="store_true", help="don't auto-shake")
+    g.add_argument("--auto-area", action="store_true",
+                   help="find the reel area by itself, even if one is saved (always on if none is)")
     g.add_argument("--record", action="store_true", help="record screen, audio and events while fishing")
 
     g = p.add_argument_group("casting")
-    g.add_argument("--cast-min", type=float, default=0.7, metavar="SEC", help="shortest cast hold [0.7]")
-    g.add_argument("--cast-max", type=float, default=1.4, metavar="SEC", help="longest cast hold [1.4]")
+    g.add_argument("--cast-min", type=float, default=0.7, metavar="SEC", help="shortest cast hold without the meter [0.7]")
+    g.add_argument("--cast-max", type=float, default=1.4, metavar="SEC", help="longest cast hold without the meter [1.4]")
+    g.add_argument("--cast-lead", type=float, default=0.05, metavar="SEC",
+                   help="let go this early to make up for lag [0.05]; raise if casts are late")
+    g.add_argument("--zoom", type=int, default=8, metavar="N",
+                   help="perfect: scroll steps to zoom back out [8]; higher = further away")
+    g.add_argument("--tilt", type=int, default=155, metavar="N",
+                   help="perfect: how far to tilt up from looking straight down [155]")
+    g.add_argument("--turn-time", type=float, default=1.5, metavar="SEC",
+                   help="perfect: how long to turn the camera for half a turn [1.5]")
     g.add_argument("--cast-delay", type=float, default=0.5, metavar="SEC",
                    help="wait after a catch before casting [0.5]")
     g.add_argument("--recast-after", type=float, default=20, metavar="SEC",
@@ -937,12 +1594,19 @@ def main():
                    help="predict the bar this far ahead [0.3]; raise if it overshoots")
     g.add_argument("--gain", type=float, default=1.5, metavar="N",
                    help="steering strength [1.5]")
-    g.add_argument("--tap-every", type=float, default=0.12, metavar="SEC",
-                   help="time between reeling taps [0.12]; lower = faster taps")
+    g.add_argument("--tap-every", type=float, metavar="SEC",
+                   help="time between reeling taps [0.12, pinion: 0.06]; lower = faster taps")
     g.add_argument("--end-after", type=float, default=1.5, metavar="SEC",
                    help="bar gone this long = reel over [1.5]")
     g.add_argument("--fish-tolerance", type=int, default=25, metavar="N",
                    help="fish line color match [25]")
+
+    g.add_argument("--pinion-lead", type=float, default=0.03, metavar="SEC",
+                   help="pinion: delay between a click and the bar reacting [0.03]")
+    g.add_argument("--pinion-gain", type=float, default=10, metavar="N",
+                   help="pinion: steering strength [10]")
+    g.add_argument("--pinion-accel", type=float, default=2.3, metavar="N",
+                   help="pinion: how hard the bar speeds up, in bar tracks/s^2 [2.3]")
 
     g = p.add_argument_group("audio / tools")
     g.add_argument("--bell-level", type=float, default=80, metavar="N",
@@ -951,6 +1615,11 @@ def main():
                    help="isolate: mute the game for you (the macro still hears it)")
     g.add_argument("--source", metavar="SRC", help="listen: audio source or .wav file")
     g.add_argument("--seconds", type=float, default=60, metavar="SEC", help="record: how long [60]")
+    return p
+
+
+def main():
+    p = build_parser()
     args = p.parse_args()
     if args.command in ("save", "load") and not args.name:
         p.error(f"{args.command} needs a name, for example: ./macro.py {args.command} ocean")
@@ -966,6 +1635,12 @@ def main():
         isolate_on(args.mute)
     elif args.command == "unisolate":
         isolate_off()
+    elif args.command == "position":
+        if not isolated():
+            print(f"Starting in {args.start_delay:.0f}s: click into the Roblox window now.")
+            time.sleep(args.start_delay)
+        if set_position(args):
+            print("Done. You should see your character's front. Adjust with --zoom, --tilt and --turn-time.")
     elif args.command == "test-click":
         test_click()
     elif args.command == "setup":
@@ -986,9 +1661,8 @@ def main():
             print()
     else:
         cfg = load_config()
-        if "reel_box" not in cfg:
-            print("The reel area needs to be picked again (it now follows the Roblox window).")
-            cfg = setup("reel")
+        if args.jingle and args.pinion:
+            p.error("pick one: --jingle or --pinion")
         fish(args, cfg)
 
 
