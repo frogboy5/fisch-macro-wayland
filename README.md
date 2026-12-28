@@ -112,7 +112,7 @@ The first start downloads every rod's picture and stats from the [Fisch Wiki](ht
 - Pinion's Aria and Jinglestar Rod use their special mode automatically.
 - A rod says **Customized** once you change one of its options.
 - **Delete rod** (or the Del key) takes a rod off your list. With no rods, an **Unset Rod** fishes with the default options.
-- The gear at the top right opens the settings: colors, and **Update from wiki**.
+- The gear at the top right opens the settings: colors, **Update from wiki**, and **Sway only features**, which adds an **Isolate** checkbox to the top bar.
 - **Config file** switches between whole sets of rods and options (saved in `configs/`).
 - Press **Start**, then click into Roblox within 3 seconds. **Stop** ends it.
 
@@ -228,7 +228,6 @@ The macro reads the screen, so keep the Roblox window visible on a monitor.
 | `wiki.py` | Downloads rod pictures, stats and enchant colors for the GUI |
 | `wiki_data/`, `configs/` | Created by the GUI: downloaded data and your config files |
 | `reel_config.json` | Saved reel bar area |
-| `.isolate_state.json` | Marks that isolate mode is on |
 | `recordings/` | Created by `record` / `--record` |
 
 ---

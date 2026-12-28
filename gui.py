@@ -44,25 +44,32 @@ RED, TEXT, DIM, GOLD = "#ff5a5a", "#f2f2f5", "#9a9aa8", "#ffd76a"
 DEFAULT_COLORS = {"accent": "#90eeb4", "background": "#08080d"}
 
 
+def load_settings():
+    try:
+        saved = json.loads(SETTINGS.read_text())
+        return saved if isinstance(saved, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(**changes):
+    CONFIGS.mkdir(exist_ok=True)
+    SETTINGS.write_text(json.dumps(load_settings() | changes))
+
+
 class Theme:
     """The two colors from the settings, and the shades made from them."""
 
     def __init__(self):
-        self.colors = dict(DEFAULT_COLORS)
-        try:
-            saved = json.loads(SETTINGS.read_text())
-            self.colors |= {k: v for k, v in saved.items()
-                            if k in DEFAULT_COLORS and QColor(v).isValid()}
-        except (OSError, ValueError, AttributeError):
-            pass
+        self.colors = DEFAULT_COLORS | {k: v for k, v in load_settings().items()
+                                        if k in DEFAULT_COLORS and QColor(v).isValid()}
 
     def set(self, key, color):
         color = QColor(color)
         if key == "background" and color.lightnessF() > 0.2:  # the text is light, so stay dark
             color = QColor.fromHslF(max(0, color.hslHueF()), color.hslSaturationF(), 0.2)
         self.colors[key] = color.name()
-        CONFIGS.mkdir(exist_ok=True)
-        SETTINGS.write_text(json.dumps(self.colors))
+        save_settings(**self.colors)
 
     def mix(self, amount, other=TEXT):
         """The background with some of another color in it."""
@@ -590,6 +597,17 @@ class Settings(QDialog):
         self.update_button.setEnabled(not win.downloading)
         self.update_button.clicked.connect(self.update_rods)
         page.addWidget(self.update_button, alignment=Qt.AlignmentFlag.AlignLeft)
+
+        page.addWidget(win.label("Desktop", "head"))
+        self.sway = Check("Sway only features")
+        self.sway.setToolTip("Adds the Isolate checkbox to the top bar. "
+                             "Turning this off turns isolate off too.")
+        if not os.environ.get("SWAYSOCK"):
+            self.sway.setText("Sway only features (you're not using Sway)")
+        self.sway.setEnabled(bool(os.environ.get("SWAYSOCK")) and not win.proc)
+        self.sway.setChecked(win.sway_features())
+        self.sway.clicked.connect(lambda on: win.set_sway_features(on))
+        page.addWidget(self.sway)
         self.message = QLabel(wordWrap=True)
         self.message.setObjectName("dim")
         self.message.setMinimumHeight(48)
@@ -645,7 +663,9 @@ class Window(QMainWindow):
         self.rod_read.connect(self.rod_was_read)
         self.timer = QTimer(self, interval=3000)
         self.timer.timeout.connect(self.read_rod)
+        self.timer.timeout.connect(self.show_isolate)
         self.timer.start()
+        self.show_isolate()
         self.progress.connect(self.show_progress)
         self.downloaded.connect(self.download_done)
         if self.wiki.load():
@@ -706,6 +726,12 @@ class Window(QMainWindow):
         self.new_button = self.button("New", self.new_config)
         top.addWidget(self.new_button)
         top.addStretch()
+        self.isolate = Check("Isolate")
+        self.isolate.setToolTip("Gives the macro its own mouse and keyboard, so you can use your "
+                                "PC while it fishes.\nSway reloads for a moment when you switch it. "
+                                "It stays on after you close this window.")
+        self.isolate.clicked.connect(lambda on: self.set_isolate(on))
+        top.addWidget(self.isolate)
         self.auto = Check("Auto-detect rod")
         self.auto.setToolTip("Reads your rod and its enchants from the hotbar in the game "
                              "and picks it here")
@@ -1035,6 +1061,30 @@ class Window(QMainWindow):
         self.fill_editor()
         self.changed()
 
+    # ---- isolate (Sway only)
+
+    def sway_features(self):
+        return bool(os.environ.get("SWAYSOCK")) and load_settings().get("sway") is True
+
+    def set_sway_features(self, on):
+        save_settings(sway=on)
+        self.show_isolate()
+        if not on and macro.isolated(fresh=True):
+            self.set_isolate(False)
+
+    def show_isolate(self):
+        """Show the checkbox if it's turned on in the settings, ticked if isolate really is on."""
+        on = self.sway_features()
+        self.isolate.setVisible(on)
+        self.isolate.setEnabled(not self.proc)
+        if on and not self.proc:
+            self.isolate.setChecked(macro.isolated(fresh=True))
+
+    def set_isolate(self, on):
+        self.launch(["isolate" if on else "unisolate"])
+        self.start.setEnabled(False)  # stopping halfway would leave it half on
+        self.say("Turning isolate on..." if on else "Turning isolate off...")
+
     # ---- reading the equipped rod from the game
 
     def set_auto(self, on):
@@ -1147,6 +1197,7 @@ class Window(QMainWindow):
         self.start.style().polish(self.start)
         self.start.setEnabled(on or bool(self.rod) or self.auto.isChecked())
         self.area.setEnabled(not on)
+        self.show_isolate()
 
     def read(self):
         self.output = (self.output + bytes(self.proc.readAll()).decode(errors="replace"))[-4000:]

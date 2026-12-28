@@ -252,12 +252,24 @@ def find_bar(arr, brown=False):
     return best
 
 
-STATE = Path(__file__).with_name(".isolate_state.json")
 YDO = "9011:26214:ydotoold_virtual_device"
+_isolated = {"on": False, "checked": 0.0}
 
 
-def isolated():
-    return STATE.exists()
+def isolated(fresh=False):
+    """True if the macro's input device is on its own seat. Asks Sway, so it's right even if
+    isolate was turned on or off somewhere else."""
+    if not os.environ.get("SWAYSOCK"):
+        return False
+    if fresh or time.time() - _isolated["checked"] > 2:
+        _isolated["checked"] = time.time()
+        try:
+            seats = json.loads(run(["swaymsg", "-t", "get_seats", "-r"]))
+            _isolated["on"] = any(s["name"] == "macro" and any(d["identifier"] == YDO
+                                  for d in s["devices"]) for s in seats)
+        except (subprocess.SubprocessError, OSError, ValueError):
+            pass  # keep the last answer
+    return _isolated["on"]
 
 
 def macro_seat():
@@ -265,11 +277,19 @@ def macro_seat():
 
 
 def unload_audio():
-    if STATE.exists():
+    """Remove the private audio channel, if there is one."""
+    ours = []
+    for line in run(["pactl", "list", "short", "modules"]).decode().splitlines():
+        number, name, args = (line.split("\t") + ["", ""])[:3]
+        args = args.split()  # some modules' settings run over several lines: those match nothing
+        if name == "module-loopback" and "source=fisch.monitor" in args:
+            ours.insert(0, number)
+        elif name == "module-null-sink" and "sink_name=fisch" in args:
+            ours.append(number)
+    if ours:
         move_sober_audio(run(["pactl", "get-default-sink"]).decode().strip())
-        for m in json.loads(STATE.read_text())["modules"]:
-            subprocess.run(["pactl", "unload-module", m], capture_output=True)
-        STATE.unlink()
+        for number in ours:
+            subprocess.run(["pactl", "unload-module", number], capture_output=True)
 
 
 def isolate_on(mute=False):
@@ -279,21 +299,22 @@ def isolate_on(mute=False):
     sway("reload")
     time.sleep(1.5)
     sway(f'seat macro attach "{YDO}"')
-    null = run(["pactl", "load-module", "module-null-sink", "sink_name=fisch",
-                "sink_properties=device.description=Fisch"]).decode().strip()
-    STATE.write_text(json.dumps({"modules": [null]}))
+    time.sleep(0.3)
+    if not isolated(fresh=True):
+        sys.exit("Couldn't isolate: the macro's input device wasn't found. Is ydotool running?")
+    run(["pactl", "load-module", "module-null-sink", "sink_name=fisch",
+         "sink_properties=device.description=Fisch"])
     if not mute:
         # play the private channel on your normal output too, so you still hear the game
-        loop = run(["pactl", "load-module", "module-loopback", "source=fisch.monitor",
-                    "latency_msec=30"]).decode().strip()
-        STATE.write_text(json.dumps({"modules": [loop, null]}))
+        run(["pactl", "load-module", "module-loopback", "source=fisch.monitor",
+             "latency_msec=30"])
     move_sober_audio("fisch")
-    print("Isolated: the macro has its own seat, your mouse and keyboard stay normal.")
     if mute:
         print("Game audio is muted for you (the macro still hears the jingle).")
     else:
         print("You still hear the game. To mute it: './macro.py isolate --mute'.")
     print("Undo: './macro.py unisolate' or Super+Shift+C.")
+    print("Isolated: the macro has its own seat, your mouse and keyboard stay normal.")
 
 
 def move_sober_audio(sink):
@@ -307,6 +328,7 @@ def isolate_off():
     if compositor() == "sway":
         sway("reload")
     unload_audio()
+    _isolated["checked"] = 0.0
     print("Back to normal: one seat, normal audio.")
 
 
