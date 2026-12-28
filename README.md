@@ -9,7 +9,7 @@ It casts, shakes and reels for you. It reads the reel bar straight off the scree
 ## Features
 
 - **Auto-cast**: holds left click for a random 0.7–1.4 seconds.
-- **Perfect casts** (on by default, `--no-perfect` turns them off): zooms all the way in and back out so the camera is always in the same position, then watches the power meter and lets go at the green cap. Look at the water before you start it. If it can't get a perfect within 5 seconds, it lets go at a random time.
+- **Perfect casts** (on by default, `--no-perfect` turns them off): watches the power meter and lets go at the green cap. It works from any camera angle and distance as long as the meter is in view, on either side of you. After each cast it checks if the meter flashed green, and lets go a little earlier or later next time if it didn't. `--best-camera` moves the camera for you: it looks all the way round and picks the angle where the meter is easiest to read (look at the water before you start). If it can't read the meter twice in a row, it tries the next best angle.
 - **Auto-shake**: spams Enter after each cast until the reel starts.
 - **Auto-reel**: reads the reel bar and steers your bar onto the fish, predicting the bar's momentum so it doesn't overshoot.
 - **Works on any monitor**: the reel area follows the Roblox window if you move or resize it.
@@ -38,6 +38,14 @@ Casting, shaking and reeling work with **any rod**. Some rods also have a specia
 |---|---|---|
 | **Jingle Star Rod** | `--jingle` | Rings the rod's bell on a steady rhythm while reeling, and listens to the game audio to check that the rings land. |
 | **Pinion's Aria** | `--pinion` | Watches the falling notes and gets the bar under each one before it lands, staying as close to the fish as it can. Finds the reel by itself (no setup) and doesn't need sound. |
+
+**Halibut Harpoon** (`--rod "Halibut Harpoon"`, automatic in the GUI): looks for the blue circle that shows where the harpoons will land, and keeps both the fish and that spot in the bar until they have landed. If they can't both fit, it stays with the fish. `--no-harpoons` turns this off.
+
+**Lullaby** (`--rod Lullaby`, automatic in the GUI): only clicks while the metronome is on a colored part, since any other click is a miss (-5% progress). In between it holds the click and picks the moment to let go, which is never punished, to keep the fish in the bar. It learns the rhythm from the lights in the first 2 seconds of every reel, so it works with any mode, and doesn't click until it knows it. If clicks land late, raise `--lullaby-lag`.
+
+### Rods with a recolored reel
+
+Some rods change the colors of the reel. The macro knows the colors of 31 of them: the GUI uses them by itself, or add `--rod "Apollo's Sunshot"`. They were measured from pictures on the [Official Fisch Wiki](https://fischipedia.org) (CC BY-NC-SA 4.0) and tested on made-up reels, not with every rod in the game. Fish once with a normal rod first, so the macro has measured where the reel is. Skins that change the reel aren't covered.
 
 ### Please add more rods!
 
@@ -173,7 +181,7 @@ Run `./macro.py --help` for the full list. In short:
 
 | Group | Options |
 |---|---|
-| Modes | `--jingle`, `--pinion`, `--no-perfect`, `--no-cast`, `--no-shake`, `--auto-area`, `--record` |
+| Modes | `--jingle`, `--pinion`, `--no-perfect`, `--best-camera`, `--no-cast`, `--no-shake`, `--auto-area`, `--rod`, `--no-harpoons`, `--record` |
 | Casting | `--cast-lead` [0.05], `--zoom` [8], `--tilt` [155], `--turn-time` [1.5], `--cast-min` [0.7], `--cast-max` [1.4], `--cast-delay` [0.5], `--recast-after` [20], `--afk-guard` [45], `--start-delay` [3] |
 | Shaking | `--shake-start` [0.25], `--shake-every` [0.15], `--shake-time` [15] |
 | Reeling | `--lead` [0.3], `--gain` [1.5], `--tap-every` [0.12], `--end-after` [1.5], `--fish-tolerance` [25] |
@@ -219,8 +227,8 @@ The macro reads the screen, so keep the Roblox window visible on a monitor.
 | Problem | Fix |
 |---|---|
 | Doesn't cast | Run `./macro.py test-click`. In normal mode, click into Roblox during the countdown |
-| Casts aren't perfect | Late (past the cap): raise `--cast-lead`, for example to 0.08. Early: lower it to 0.02 |
-| Perfect cast camera position is off | Run `./macro.py position` and adjust `--zoom`, `--tilt` and `--turn-time` (1.5 is meant to be half a turn) |
+| Casts aren't perfect | Make sure the meter beside your character is in view, or turn on `--best-camera`. It corrects its own timing over a few casts. Still late (past the cap): raise `--cast-lead`, for example to 0.08. Early: lower it to 0.02 |
+| `--best-camera` ends in a bad spot | Run `./macro.py position` and adjust `--zoom`, `--tilt` and `--turn-time` (1.5 is meant to be half a turn) |
 | Stuck on "waiting for a bite" | A cast didn't register (often the catch popup). Try `--cast-delay 1.5` |
 | Kicked for being AFK | The macro forces a cast if it sends no input for 45s (`--afk-guard`). If it still happens, run with `--record` and share the `events.log` |
 | Shake opens menus | Increase `--shake-start` or `--shake-every` |
@@ -241,6 +249,9 @@ The macro reads the screen, so keep the Roblox window visible on a monitor.
 | `rodreader.py` | Reads your equipped rod from the game's hotbar |
 | `wiki.py` | Downloads rod pictures, stats and enchant colors for the GUI |
 | `wiki_data/`, `configs/` | Created by the GUI: downloaded data and your config files |
+| `lullaby.py` | Reads the Lullaby's metronome and plans the clicks |
+| `harpoons.py` | Finds the Halibut Harpoon's circles |
+| `skins.py`, `skins.json` | Reel colors of recolored rods |
 | `reel_config.json` | Saved reel bar area |
 | `recordings/` | Created by `record` / `--record` |
 

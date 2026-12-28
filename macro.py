@@ -17,6 +17,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from meter import CastMeter, flash, flash_region, meter_clutter
+
 CONFIG = Path(__file__).with_name("reel_config.json")
 FISH_COLOR = [64, 72, 81]
 
@@ -905,12 +907,12 @@ def mouse_move(x, y, wheel=False):
 def set_position(args):
     """Put the camera in the same spot every time: zoom all the way in, which makes the character
     face where you're looking, look straight down, tilt back up a set amount, zoom out a set
-    amount, then turn half way round to see the character's front."""
+    amount. Then look all the way round for the best angle to read the power meter from."""
     aim_at_game()
     time.sleep(0.1)
     if not sober_has_focus():
-        print("\n  Couldn't get into position: Roblox doesn't have focus.")
-        return False
+        print("\n  Couldn't move the camera: Roblox doesn't have focus.")
+        return None
     for _ in range(30):
         mouse_move(0, 1, wheel=True)
         time.sleep(0.02)
@@ -929,9 +931,44 @@ def set_position(args):
         time.sleep(0.05)
     time.sleep(0.5)
     aim_at_game()
-    done = hold_key(KEY_LEFT, args.turn_time)
-    time.sleep(0.3)
-    return done
+    angles = Angles(args.turn_time)
+    return angles if angles.search() else None
+
+
+class Angles:
+    """Finds the camera angle where the power meter is easiest to read: eight angles all the way
+    round, best first."""
+    COUNT = 8
+
+    def __init__(self, half_turn):
+        self.step = 2 * half_turn / self.COUNT
+        self.now, self.order = 0, []
+
+    def turn(self, steps):
+        steps %= self.COUNT
+        if steps and not hold_key(KEY_LEFT, steps * self.step):
+            return False
+        self.now = (self.now + steps) % self.COUNT
+        time.sleep(0.3)
+        return True
+
+    def search(self):
+        scores = []
+        for k in range(self.COUNT):
+            r = sober_rect()
+            if not r:
+                return False
+            x, y, w, h = CastMeter().region(r, 0)
+            picture = grab(f"{r['x'] + x},{r['y'] + y} {w}x{h}")
+            scores.append((meter_clutter(np.asarray(picture), r["height"]), k))
+            if not self.turn(1):
+                return False
+        self.order = [k for _, k in sorted(scores)]
+        return self.next()
+
+    def next(self):
+        """Go to the best angle that hasn't been tried yet."""
+        return bool(self.order) and self.turn(self.order.pop(0) - self.now)
 
 
 def test_click():
@@ -1133,6 +1170,8 @@ def spans(mask, gap=1):
     return [(int(a), int(b) + 1) for a, b in zip(i[np.r_[0, cut + 1]], i[np.r_[cut, len(i) - 1]])]
 
 
+QUICK = 2.4  # how much harder to steer when going for harpoon circles
+USUAL_AREA = [0.2993, 0.8389, 0.4014, 0.039]  # where Roblox normally puts the reel
 SEARCH = (0.2, 0.7, 0.6, 0.27)  # where a reel bar can be, as parts of the Roblox window
 
 
@@ -1453,131 +1492,6 @@ class PinionPilot:
         return aim, self.duty
 
 
-class CastMeter:
-    """Reads the power meter beside your character while a cast charges: a thin white column with
-    black edges that fills up to a small green cap. Letting go right at the cap is a perfect cast.
-    The fill speed is different every cast, so it is measured live instead of using a fixed hold."""
-
-    def __init__(self):
-        self.reset()
-
-    def reset(self):
-        self.lock = None  # (x, bottom, cap) once the whole meter has been seen
-        self.aim = 1.05   # the top of the green cap; 1.0 is where the cap starts
-        self.samples = []
-        self.first, self.still = None, 0  # level when locked, looks since then without moving
-        self.ignore = []  # columns that looked like a meter but never moved
-        self.speed = 0.0
-
-    @staticmethod
-    def region(r):
-        # both sides of the character: the meter swaps sides depending on where you look
-        cx, h = r["x"] + r["width"] // 2, r["height"]
-        half = min(r["width"] // 2, round(0.3 * h))
-        return f"{cx - half},{r['y'] + round(0.35 * h)} {2 * half}x{round(0.4 * h)}"
-
-    def read(self, arr):
-        """How full the meter is (0 to 1), or None if it isn't there."""
-        left_edge = max(0, self.lock[0] - 20) if self.lock else 0
-        if self.lock:  # only the part around the meter matters now, which is much faster
-            arr = arr[:, left_edge:self.lock[0] + 21]
-        a = arr.astype(np.int16)
-        r, g, b = a[..., 0], a[..., 1], a[..., 2]
-        black = a.max(axis=2) < 45
-        white = (r > 225) & (g > 225) & (b > 200) & (abs(r - g) < 14) & (r >= b)
-        left, right = np.zeros_like(black), np.zeros_like(black)
-        for d in range(1, max(5, arr.shape[0] // 90) + 1):
-            left[:, d:] |= black[:, :-d]
-            right[:, :-d] |= black[:, d:]
-        edged = left & right
-        fill = white & edged
-        # a shadow can dim the top of the meter, so the fill may continue as grey
-        grey = (r > 120) & (abs(r - g) < 8) & (r - b >= 0) & (r - b < 20) & edged
-        cols = np.nonzero(fill.sum(axis=0) >= 5)[0]
-        if self.lock:
-            cols = cols[abs(cols + left_edge - self.lock[0]) <= 6]
-        for x in self.ignore:
-            cols = cols[abs(cols + left_edge - x) > 12]
-        green = (g > 110) & (g - r > 40) & (g - b > 40)
-        best = None
-        for x in cols:
-            d = np.diff(np.concatenate([[0], fill[:, x].astype(np.int8), [0]]))
-            starts, ends = np.nonzero(d == 1)[0], np.nonzero(d == -1)[0]
-            i = int(np.argmax(ends - starts))
-            top, bottom = int(starts[i]), int(ends[i])
-            if bottom - top < 5 or (best and bottom - top <= best[2] - best[1]):
-                continue
-            if self.lock:
-                if abs(bottom - self.lock[1]) > 8:
-                    continue
-                cap = self.lock[2] + bottom - self.lock[1]
-                while top > cap and grey[top - 1, x]:
-                    top -= 1
-            else:
-                caps = np.nonzero(green[:top, max(0, x - 1):x + 2].any(axis=1))[0]
-                if not len(caps):
-                    continue
-                cap = int(caps[-1]) + 1
-                tall = bottom - cap
-                if not 0.08 * arr.shape[0] < tall < 0.8 * arr.shape[0]:
-                    continue
-                while top > cap and grey[top - 1, x]:
-                    top -= 1
-                if top > cap and edged[cap:top, x].mean() < 0.7:
-                    continue
-                # Straight black edges and a small cap, so the mouse pointer can't pass for a meter
-                reach = max(5, arr.shape[0] // 90) + 1
-                sides = black[cap:bottom, max(0, x - reach):x + reach + 1].mean(axis=0)
-                mid = x - max(0, x - reach)
-                if sides[:mid].max(initial=0) < 0.8 or sides[mid + 1:].max(initial=0) < 0.8:
-                    continue
-                wide = green[max(0, cap - 3):cap, max(0, x - 20):x + 21].any(axis=0).sum()
-                high = green[max(0, cap - tall // 4):cap, x].sum()
-                if wide > 0.2 * tall or high > 0.15 * tall:
-                    continue
-            best = (int(x), top, bottom, cap)
-        if not best:
-            return None
-        x, top, bottom, cap = best
-        if not self.lock:
-            self.lock = (x, bottom, cap)
-            edge = cap
-            while edge > 0 and green[edge - 1, max(0, x - 1):x + 2].any():
-                edge -= 1
-            self.aim = 1 + min(0.1, (cap - edge) / (bottom - cap))
-        level = min(1.0, (bottom - top) / (bottom - cap))
-        if self.first is None:
-            self.first = level
-        if self.still is not None:
-            self.still = self.still + 1 if abs(level - self.first) < 0.05 else None
-            if self.still and self.still >= 8:
-                self.ignore.append(self.lock[0])
-                self.lock, self.first, self.still, self.samples = None, None, 0, []
-                return None
-        return level
-
-    def add(self, level, when):
-        full = self.full_at()
-        if full and len(self.samples) >= 6:
-            # far behind a steady fill: something is covering the meter, so skip this reading
-            expected = self.aim - (full - when) * self.speed
-            if expected < 0.99 and level < expected - 0.04:
-                return
-        self.samples.append((when, level))
-
-    def full_at(self):
-        """When the fill will reach the top of the cap, or None if it's falling or not known yet."""
-        pts = np.array([p for p in self.samples[-8:] if p[1] < 0.99])
-        if len(pts) < 4 or (np.diff(pts[:, 1]) < -0.005).any():
-            return None
-        t = pts[:, 0] - pts[-1, 0]
-        speed, level = np.polyfit(t, pts[:, 1], 1)
-        if speed < 0.3:
-            return None
-        self.speed = speed
-        return pts[-1, 0] + (self.aim - level) / speed
-
-
 class Recorder:
 
     def __init__(self):
@@ -1589,8 +1503,9 @@ class Recorder:
         self.audio = subprocess.Popen(["parec", "-d", src, "--file-format=wav", "--rate=22050",
                                        "--channels=1", str(self.out / "audio.wav")])
         self.running = True
-        self.frames = 0
+        self.frames = self.closeups = 0
         threading.Thread(target=self._frames, daemon=True).start()
+        threading.Thread(target=self._closeups, daemon=True).start()
 
     def _frames(self):
         while self.running:
@@ -1603,13 +1518,36 @@ class Recorder:
                 self.frames += 1
             time.sleep(0.2)
 
+    def _closeups(self):
+        """Sharp pictures of the reel and what's around it, up to 20 a second."""
+        x, y, w, h = load_config().get("auto_box") or USUAL_AREA
+        rect, checked = None, 0.0
+        while self.running:
+            began = time.time()
+            try:
+                if began - checked > 1:
+                    rect, checked = sober_rect(), began
+                if rect:
+                    left, top = max(0, x - 0.03), max(0, y - 0.13)
+                    wide, tall = min(1 - left, w + 0.06), min(1 - top, h + 0.2)
+                    img = grab(f"{rect['x'] + round(left * rect['width'])},"
+                               f"{rect['y'] + round(top * rect['height'])} "
+                               f"{round(wide * rect['width'])}x{round(tall * rect['height'])}")
+                    img.save(self.out / f"reel{self.closeups:05d}_{began - self.start:07.3f}s.jpg",
+                             quality=88)
+                    self.closeups += 1
+            except (subprocess.SubprocessError, OSError, ValueError):
+                pass  # the window was moved or closed: try again
+            time.sleep(max(0.005, began + 0.05 - time.time()))
+
     def log(self, msg):
         self.log_file.write(f"{time.time() - self.start:7.3f} {msg}\n")
 
     def stop(self):
         self.running = False
         self.audio.terminate()
-        print(f"\nSaved {self.frames} frames + audio.wav + events.log in {self.out}")
+        print(f"\nSaved {self.frames} frames, {self.closeups} close-ups of the reel, audio.wav and "
+              f"events.log in {self.out}")
 
 
 class NoRecorder:
@@ -1638,7 +1576,26 @@ def fish(args, cfg):
     fish_col = FISH_COLOR
     box = {"geom": None, "checked": 0.0}
     known = cfg.get("reel_box") or cfg.get("auto_box")
-    finder = ReelFinder() if not args.pinion and (args.auto_area or not known) else None
+    harpoons = None
+    lullaby = None
+    skin = None  # for rods whose reel has its own colors
+    if args.rod == "Lullaby":
+        from lullaby import REACH, Pilot
+        lullaby = Pilot(args.lullaby_accel, args.lullaby_lag, rec.log)
+        known = USUAL_AREA
+        print("Lullaby: only clicking while the metronome is on a colored part.")
+    elif args.rod and not args.pinion and not args.jingle:
+        import skins
+        looks = skins.load()
+        if args.rod in looks:
+            skin = skins.Skin(looks[args.rod])
+            # it needs the exact ends of the track, so a measured area beats a hand-picked one
+            known = cfg.get("auto_box") or USUAL_AREA
+            print(f"Using the reel colors of {args.rod}.")
+            if args.rod == "Halibut Harpoon" and not args.no_harpoons:
+                from harpoons import Harpoons, find_circle
+                harpoons = Harpoons(rec.log)
+    finder = ReelFinder() if not args.pinion and not skin and not lullaby and (args.auto_area or not known) else None
 
     def search(reel_over=False):
         """Look for the reel area. A saved area keeps working until a better one is found."""
@@ -1652,6 +1609,16 @@ def fish(args, cfg):
 
     def look_for_bar():
         """(bar, picture of the reel area). The bar is None if there's no reel."""
+        if lullaby:
+            when = time.time()
+            return lullaby.look(np.asarray(grab(region())), when), None
+        if skin:
+            picture = grab(region())
+            bar, state["fish"] = skin.read(picture, state["reeling"])
+            if harpoons and bar and state["reeling"]:
+                state["size"] = picture.width
+                harpoons.look(find_circle(picture, bar[2], box["tall"]), bar, state["fish"], time.time())
+            return bar, None
         search()
         if not (known or finder and finder.box):
             return None, None
@@ -1683,6 +1650,11 @@ def fish(args, cfg):
                 # Search a taller strip than the saved box, so the bar is found even if the
                 # window size changed and Roblox moved it up or down a little.
                 pad = max(fh, 0.05) * r["height"]
+                if harpoons:
+                    pad = max(pad, 1.8 * fh * r["height"])  # their circle floats above the reel
+                if lullaby:
+                    pad = REACH * fw * r["width"]  # the metronome is above the reel
+                box["tall"] = max(6, round(fh * r["height"]))
                 top = max(r["y"], round(r["y"] + fy * r["height"] - pad))
                 bottom = min(r["y"] + r["height"], round(r["y"] + (fy + fh) * r["height"] + pad))
                 box["geom"] = (f"{r['x'] + round(fx * r['width'])},{top} "
@@ -1690,7 +1662,8 @@ def fish(args, cfg):
         if not box["geom"]:
             sys.exit("Couldn't find the Roblox (Sober) window.")
         return box["geom"]
-    state = {"reeling": False, "last_seen": 0.0, "hits": 0, "clear": False, "sure": False}
+    state = {"reeling": False, "last_seen": 0.0, "hits": 0, "clear": False, "sure": False,
+             "fish": None}
 
     pilot = PinionPilot(rec.log) if args.pinion else None
     meter = CastMeter()
@@ -1717,59 +1690,82 @@ def fish(args, cfg):
             return pilot.look() is not None
         return look_for_bar()[0] is not None
 
-    view = {"tries": 0, "ok": False}
+    view = {"angles": None, "missed": 0}
+    timing = {"fix": 0.0, "last": None}  # learned while fishing, on top of --cast-lead
 
-    def fix_position():
-        """The meter is left of the character when the camera sees its front. If the last cast had
-        it on the right, turn around (at most twice, so it can't spin forever)."""
-        if view["ok"] or not meter.lock or meter.still is not None or view["tries"] >= 2:
-            return
+    def look_at_meter():
+        """(when, how full, picture, where the picture is) right now."""
         r = sober_rect()
-        if not r:
-            return
-        middle = int(meter.region(r).split(" ")[1].split("x")[0]) / 2
-        if meter.lock[0] < middle:
-            view["ok"] = True
-            return
-        view["tries"] += 1
-        rec.log("position: meter is on the right, turning around")
-        hold_key(KEY_LEFT, args.turn_time)
-        time.sleep(0.3)
+        looked = time.time()
+        spot = meter.region(r, looked)
+        x, y, w, h = spot
+        arr = np.asarray(grab(f"{r['x'] + x},{r['y'] + y} {w}x{h}"))
+        return looked, meter.read(arr, spot, r["height"], looked), arr, spot
 
     def perfect_hold(start):
         """Wait until it's time to let go for a perfect cast. False if there's no meter to read."""
         meter.reset()
-        r = sober_rect()
-        if not r:
+        if not sober_rect():
             return False
-        geom, seen_at = meter.region(r), None
         while time.time() - start < 5:
-            looked = time.time()
             try:
-                level = meter.read(np.asarray(grab(geom)))
-            except (subprocess.SubprocessError, OSError, ValueError):
-                level = None
+                looked, level, _, _ = look_at_meter()
+            except (subprocess.SubprocessError, OSError, ValueError, TypeError):
+                continue
             now = time.time()
             if level is None:
-                if now - (seen_at or start) > (0.4 if seen_at else 0.6):
-                    rec.log("perfect cast: " + ("lost the meter" if seen_at else "no meter found"))
+                if now - (meter.seen or start) > 1.2:
+                    rec.log("perfect cast: " + ("lost the meter" if meter.seen else "no meter found"))
                     return False
-            else:
-                seen_at = now
-                meter.add(level, looked)
-                rec.log(f"cast meter {level:.3f}")
+                continue
+            meter.add(level, looked)
+            rec.log(f"cast meter {level:.3f}")
             full = meter.full_at()
             if full is None:
                 continue
-            wait = full - args.cast_lead - now
+            wait = full - args.cast_lead - timing["fix"] - now
             # let go now if the next look would come back too late
             if -0.03 < wait < 1.5 * (now - looked):
                 time.sleep(max(0.0, wait))
-                rec.log(f"perfect cast: letting go, last level {meter.samples[-1][1]:.3f}, full in {full - now:.3f}s")
+                rec.log(f"perfect cast: letting go, last level {level:.3f}, full in {full - now:.3f}s")
                 return True
         rec.log("perfect cast: gave up after 5s, letting go at a random time")
-        time.sleep(random.uniform(0, 0.5))
-        return True
+        return False
+
+    def check_cast():
+        """The meter stops where you let go and flashes green for a perfect. Use that to let go a
+        little earlier or later next time."""
+        levels, green = [], False
+        until = time.time() + 0.45
+        while time.time() < until and meter.at:
+            try:
+                r = sober_rect()
+                spot = flash_region(r, meter.at)
+                x, y, w, h = spot
+                level, perfect = flash(np.asarray(grab(f"{r['x'] + x},{r['y'] + y} {w}x{h}")),
+                                       spot, meter.at, r["height"])
+            except (subprocess.SubprocessError, OSError, ValueError, TypeError):
+                break
+            green = green or perfect
+            if level is not None:
+                levels.append(level)
+        rec.log(f"cast result: {'PERFECT' if green else 'not perfect'}, "
+                f"levels {' '.join(f'{v:.2f}' for v in levels)}")
+        if green or len(levels) < 3 or not meter.speed:
+            timing["last"] = None
+            return green
+        stopped, highest = float(np.median(levels[-3:])), max(levels)
+        off = min(0.03, 0.5 * (1 - stopped) / meter.speed)
+        if 0.6 < stopped < 0.99:
+            # it went higher before it stopped: that was late. Otherwise it was early
+            way = 1 if highest > stopped + 0.03 else -1
+            if timing["last"] and stopped < timing["last"][0] - 0.02:
+                way = -timing["last"][1]  # the last change made it worse
+            timing["last"] = stopped, way
+            timing["fix"] += way * off
+            timing["fix"] = min(0.12, max(-args.cast_lead - 0.03, timing["fix"]))
+            rec.log(f"cast timing: letting go {args.cast_lead + timing['fix']:.3f}s early from now on")
+        return green
 
     def cast():
         state["clear"] = False
@@ -1777,23 +1773,30 @@ def fish(args, cfg):
             rec.log("cast skipped: reel bar already on screen")
             print(f"\r{'Not casting: something white is where the reel bar goes.':70}")
             return time.time() - args.recast_after / 2
-        if args.perfect:
-            fix_position()
+        if view["missed"] >= 2 and view["angles"]:
+            view["missed"] = 0
+            rec.log("camera: can't read the meter from here, trying the next best angle")
+            view["angles"].next()
         print(f"\r{'Casting...':70}", end="", flush=True)
         mouse.set(True)
         start = time.time()
         hold = random.uniform(args.cast_min, args.cast_max)
-        if not (args.perfect and perfect_hold(start)):
+        perfect = args.perfect and perfect_hold(start)
+        view["missed"] = 0 if perfect else view["missed"] + 1
+        if not perfect:
             while time.time() - start < hold:
                 if reel_visible():
                     rec.log("cast aborted: reel appeared")
                     break
                 time.sleep(0.03)
         mouse.set(False)
+        released = time.time()
+        if perfect:
+            check_cast()
         if not args.no_shake and not reel_visible():
             t = time.time()
             shake["on"], shake["until"], shake["next"] = True, t + args.shake_time, t + args.shake_start
-        rec.log(f"cast released after {time.time() - start:.3f}s")
+        rec.log(f"cast released after {released - start:.3f}s")
         return time.time()
 
     print("DISCLAIMER: try not to have a white or bright background behind the reel bar while")
@@ -1807,9 +1810,10 @@ def fish(args, cfg):
     else:
         print(f"Starting in {args.start_delay:.0f}s: click into the Roblox window now.")
         time.sleep(args.start_delay)
-    if args.perfect and not args.no_cast and not reel_visible():
-        print(f"\r{'Getting into position...':70}", end="", flush=True)
-        rec.log("position: set" if set_position(args) else "position: failed")
+    if args.perfect and args.best_camera and not args.no_cast and not reel_visible():
+        print(f"\r{'Finding the best camera angle...':70}", end="", flush=True)
+        view["angles"] = set_position(args)
+        rec.log(f"camera: best angle {view['angles'].now}" if view["angles"] else "camera: failed")
     last_cast = cast() if not args.no_cast else time.time()
     last_seen, prev_bar, reel_start, cast_at, vel = 0.0, None, 0.0, 0.0, 0.0
 
@@ -1823,7 +1827,11 @@ def fish(args, cfg):
                     bar = seen[0] if seen else None
                 else:
                     bar, arr = look_for_bar()
-                    if bar:
+                    if lullaby:
+                        fish_cols = np.array([] if lullaby.fish is None else [lullaby.fish])
+                    elif skin:
+                        fish_cols = np.array([] if state["fish"] is None else [state["fish"]])
+                    elif bar:
                         fish_cols = np.nonzero(fish_mask(arr, fish_col, args.fish_tolerance, bar[2]))[0]
             except (subprocess.SubprocessError, OSError, ValueError):
                 if in_window() and not window_open():
@@ -1860,6 +1868,8 @@ def fish(args, cfg):
                     target, duty = pilot.steer(seen, looked, now, args)
                 elif len(fish_cols):
                     target = float(np.median(fish_cols))
+                    if harpoons and state.get("size"):
+                        target = harpoons.target(bar, target, state["size"])
                 else:
                     target = center
                 error = target - (center + vel * args.lead)
@@ -1871,13 +1881,26 @@ def fish(args, cfg):
                     tapper.duty = duty
                     info = (f"reeling: aim {target:5.0f} bar {center:5.0f} | "
                             f"notes: {pilot.caught} caught, {pilot.missed} missed")
-                elif not pilot and now - reel_start < START_HOLD:
+                elif lullaby:
+                    mouse.set(lullaby.steer(mouse.down, now, looked))
+                    info = (f"reeling: fish {target:5.0f} bar {center:5.0f} | "
+                            f"{'holding' if mouse.down else 'let go '} | clicks {lullaby.clicks}")
+                elif not pilot and not harpoons and now - reel_start < START_HOLD:
                     tapper.duty = 1.0
                     info = "reeling: starting hold"
                 else:
                     width = max(1, bar[1] - bar[0])
-                    tapper.duty = float(np.clip(0.5 + args.gain * error / width, 0.15, 0.85))
+                    if harpoons:  # circles don't last long: move quicker
+                        tapper.duty = float(np.clip(0.5 + QUICK * args.gain * error / width, 0.03, 0.97))
+                    else:
+                        tapper.duty = float(np.clip(0.5 + args.gain * error / width, 0.15, 0.85))
                     info = f"reeling: fish {target:5.0f} bar {center:5.0f} | tapping {tapper.duty:.0%}"
+                    if harpoons:
+                        info = (f"reeling: aim {target:5.0f} bar {center:5.0f} | "
+                                f"harpoons: {harpoons.hit} of {harpoons.shown} hit")
+            elif lullaby and state["reeling"] and now - last_seen < 0.25:
+                time.sleep(0.005)  # don't let go for one bad picture: it may not click again for a while
+                continue
             else:
                 prev_bar = None
                 if driver:
@@ -1889,6 +1912,14 @@ def fish(args, cfg):
                 if state["reeling"] and gone > args.end_after:
                     state["reeling"] = state["clear"] = False
                     rec.log("reel ended")
+                    if lullaby:
+                        rec.log(f"lullaby: {lullaby.clicks} clicks")
+                        lullaby.reset()
+                    if skin:
+                        skin.reset()
+                    if harpoons:
+                        harpoons.finish()
+                        rec.log(f"harpoons: {harpoons.hit} of {harpoons.shown} hit")
                     search(reel_over=True)
                     if pilot:
                         rec.log(f"notes: {pilot.caught} caught, {pilot.missed} missed")
@@ -1955,7 +1986,7 @@ commands:
   (none) / run   start fishing
   setup          pick the reel bar area (screen freezes while you drag)
   test-click     hold left click on Roblox for 1s, to check clicks work
-  position       only set the camera position for perfect casts, to check it
+  position       only move the camera to the best angle for perfect casts, to check it
   listen         show live rod-sound detection from the game audio
   isolate        macro gets its own input seat (Sway); add --mute to mute the game for you
   unisolate      undo isolate (or press Super+Shift+C)
@@ -2001,12 +2032,19 @@ def build_parser():
     g.add_argument("-pinion", "--pinion", action="store_true",
                    help="catch the falling notes of the Pinion's Aria (no setup needed)")
     g.add_argument("-perfect", "--perfect", action=argparse.BooleanOptionalAction, default=True,
-                   help="get into position, then aim for perfect casts (look at the water first); "
+                   help="aim for perfect casts by reading the power meter, from any camera angle; "
                         "on unless you add --no-perfect")
+    g.add_argument("--best-camera", action="store_true",
+                   help="perfect: move the camera to the angle where the power meter is easiest to "
+                        "read (look at the water first)")
     g.add_argument("--no-cast", action="store_true", help="don't auto-cast")
     g.add_argument("--no-shake", action="store_true", help="don't auto-shake")
     g.add_argument("--auto-area", action="store_true",
                    help="find the reel area by itself, even if one is saved (always on if none is)")
+    g.add_argument("--rod", metavar="NAME",
+                   help="your rod's name, for rods whose reel has its own colors")
+    g.add_argument("--no-harpoons", action="store_true",
+                   help="Halibut Harpoon: only follow the fish, not the harpoon circle")
     g.add_argument("--record", action="store_true", help="record screen, audio and events while fishing")
 
     g = p.add_argument_group("casting")
@@ -2015,11 +2053,11 @@ def build_parser():
     g.add_argument("--cast-lead", type=float, default=0.05, metavar="SEC",
                    help="let go this early to make up for lag [0.05]; raise if casts are late")
     g.add_argument("--zoom", type=int, default=8, metavar="N",
-                   help="perfect: scroll steps to zoom back out [8]; higher = further away")
+                   help="best camera: scroll steps to zoom back out [8]; higher = further away")
     g.add_argument("--tilt", type=int, default=155, metavar="N",
-                   help="perfect: how far to tilt up from looking straight down [155]")
+                   help="best camera: how far to tilt up from looking straight down [155]")
     g.add_argument("--turn-time", type=float, default=1.5, metavar="SEC",
-                   help="perfect: how long to turn the camera for half a turn [1.5]")
+                   help="best camera: how long to turn the camera for half a turn [1.5]")
     g.add_argument("--cast-delay", type=float, default=0.5, metavar="SEC",
                    help="wait after a catch before casting [0.5]")
     g.add_argument("--recast-after", type=float, default=20, metavar="SEC",
@@ -2057,6 +2095,10 @@ def build_parser():
                    help="pinion: how hard the bar speeds up, in bar tracks/s^2 [2.3]")
 
     g = p.add_argument_group("audio / tools")
+    g.add_argument("--lullaby-lag", type=float, default=0.03, metavar="SEC",
+                   help="Lullaby: how long a click takes to reach the game [0.03]")
+    g.add_argument("--lullaby-accel", type=float, default=1.3, metavar="N",
+                   help="Lullaby: how quickly the bar speeds up, in reel widths [1.3]")
     g.add_argument("--bell-level", type=float, default=80, metavar="N",
                    help="how loud the bell must be to count [80]")
     g.add_argument("--mute", action="store_true",
@@ -2106,7 +2148,7 @@ def main():
             print(f"Starting in {args.start_delay:.0f}s: click into the Roblox window now.")
             time.sleep(args.start_delay)
         if set_position(args):
-            print("Done. You should see your character's front. Adjust with --zoom, --tilt and --turn-time.")
+            print("Done. Adjust with --zoom, --tilt and --turn-time.")
     elif args.command == "test-click":
         test_click()
     elif args.command == "setup":

@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
 
 import macro
 import rodreader
+import skins
 import wiki
 
 HERE = Path(__file__).resolve().parent
@@ -39,9 +40,11 @@ FAMILY = "Source Sans 3"
 ROD_MODES = {"Pinion's Aria": "--pinion", "Jinglestar Rod": "--jingle"}
 # Options that only do something for one rod are only shown for that rod.
 ONLY_FOR = {"pinion_lead": "Pinion's Aria", "pinion_gain": "Pinion's Aria",
-            "pinion_accel": "Pinion's Aria", "bell_level": "Jinglestar Rod"}
+            "pinion_accel": "Pinion's Aria", "bell_level": "Jinglestar Rod",
+            "no_harpoons": "Halibut Harpoon",
+            "lullaby_lag": "Lullaby", "lullaby_accel": "Lullaby"}
 HIDDEN = {"help", "command", "name", "mute", "source", "seconds", "jingle", "pinion",
-          "auto_area", "record", "sensitivity", "scroll_speed", "window_size",
+          "auto_area", "record", "rod", "sensitivity", "scroll_speed", "window_size",
           "close_roblox"}
 
 RED, TEXT, DIM, GOLD = "#ff5a5a", "#f2f2f5", "#9a9aa8", "#ffd76a"
@@ -741,6 +744,7 @@ class Window(QMainWindow):
         QApplication.instance().setStyleSheet(self.theme.style())
         self.settings, self.downloading = None, False
         self.wiki = Wiki()
+        self.skins = skins.load()  # rods whose reel has its own colors
         self.config = Config(self.last_config())
         self.rod = ""
         self.filling = self.filtering = False
@@ -1347,6 +1351,8 @@ class Window(QMainWindow):
 
     def flags(self):
         out = [ROD_MODES[self.rod]] if self.rod in ROD_MODES else []
+        if self.rod in self.skins or self.rod == "Lullaby":
+            out += ["--rod", self.rod]
         for dest, value in self.values().items():
             if dest not in self.fields or ONLY_FOR.get(dest, self.rod) != self.rod:
                 continue
