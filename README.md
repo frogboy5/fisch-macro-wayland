@@ -9,7 +9,7 @@ It casts, shakes and reels for you. It reads the reel bar straight off the scree
 ## Features
 
 - **Auto-cast**: holds left click for a random 0.7–1.4 seconds.
-- **Perfect casts** (on by default, `--no-perfect` turns them off): watches the power meter and lets go at the green cap. It works from any camera angle and distance as long as the meter is in view, on either side of you. After each cast it checks if the meter flashed green, and lets go a little earlier or later next time if it didn't. `--best-camera` moves the camera for you: it looks all the way round and picks the angle where the meter is easiest to read (look at the water before you start). If it can't read the meter twice in a row, it tries the next best angle.
+- **Perfect casts** (on by default, `--no-perfect` turns them off): watches the power meter and lets go at the green cap. It works from any camera angle and distance as long as the meter is in view, on either side of you. After each cast it checks if the meter flashed green, and lets go a little earlier or later next time if it didn't. Before the first cast it puts the camera behind you, looking slightly down, using your own Roblox sensitivity, so look at the water before you start. If the meter ends up on top of your character or is hard to read, it turns or zooms a little. `--no-best-camera` leaves your camera alone.
 - **Auto-shake**: spams Enter after each cast until the reel starts.
 - **Auto-reel**: reads the reel bar and steers your bar onto the fish, predicting the bar's momentum so it doesn't overshoot.
 - **Works on any monitor**: the reel area follows the Roblox window if you move or resize it.
@@ -45,7 +45,7 @@ Casting, shaking and reeling work with **any rod**. Some rods also have a specia
 
 ### Rods with a recolored reel
 
-Some rods change the colors of the reel. The macro knows the colors of 31 of them: the GUI uses them by itself, or add `--rod "Apollo's Sunshot"`. They were measured from pictures on the [Official Fisch Wiki](https://fischipedia.org) (CC BY-NC-SA 4.0) and tested on made-up reels, not with every rod in the game. Fish once with a normal rod first, so the macro has measured where the reel is. Skins that change the reel aren't covered.
+Some rods change the colors of the reel. The macro knows the colors of 32 of them: the GUI uses them by itself, or add `--rod "Apollo's Sunshot"`. They were measured from pictures on the [Official Fisch Wiki](https://fischipedia.org) (CC BY-NC-SA 4.0) and tested on made-up reels, not with every rod in the game. Fish once with a normal rod first, so the macro has measured where the reel is. Apollo's Sunshot was measured in the game itself. It's clicked the whole time instead of held, because once its meter is full every new press on the fish adds 9% progress. The Duskwire's reel is black on black, so it goes by the white fish line and the bar's gray fade instead; that was checked against real reels. Skins that change the reel aren't covered.
 
 ### Please add more rods!
 
@@ -181,10 +181,10 @@ Run `./macro.py --help` for the full list. In short:
 
 | Group | Options |
 |---|---|
-| Modes | `--jingle`, `--pinion`, `--no-perfect`, `--best-camera`, `--no-cast`, `--no-shake`, `--auto-area`, `--rod`, `--no-harpoons`, `--record` |
-| Casting | `--cast-lead` [0.05], `--zoom` [8], `--tilt` [155], `--turn-time` [1.5], `--cast-min` [0.7], `--cast-max` [1.4], `--cast-delay` [0.5], `--recast-after` [20], `--afk-guard` [45], `--start-delay` [3] |
+| Modes | `--jingle`, `--pinion`, `--no-perfect`, `--no-best-camera`, `--no-cast`, `--no-shake`, `--auto-area`, `--rod`, `--no-harpoons`, `--record` |
+| Casting | `--cast-lead` [0.05], `--zoom` [7], `--tilt` [20 degrees], `--turn-time` [1.5], `--cast-min` [0.7], `--cast-max` [1.4], `--cast-delay` [0.2], `--recast-after` [20], `--afk-guard` [45], `--start-delay` [3] |
 | Shaking | `--shake-start` [0.25], `--shake-every` [0.15], `--shake-time` [15] |
-| Reeling | `--lead` [0.3], `--gain` [1.5], `--tap-every` [0.12], `--end-after` [1.5], `--fish-tolerance` [25] |
+| Reeling | `--tapping` (steer by tapping quickly, like before; `--lead` [0.3], `--gain` [1.5] and `--tap-every` [0.12] are for that), `--end-after` [1], `--fish-tolerance` [25] |
 | Audio / tools | `--bell-level` [80], `--mute`, `--source`, `--seconds` [60] |
 
 Times are in seconds. Example: `./macro.py --cast-delay 1.5`
@@ -227,8 +227,9 @@ The macro reads the screen, so keep the Roblox window visible on a monitor.
 | Problem | Fix |
 |---|---|
 | Doesn't cast | Run `./macro.py test-click`. In normal mode, click into Roblox during the countdown |
-| Casts aren't perfect | Make sure the meter beside your character is in view, or turn on `--best-camera`. It corrects its own timing over a few casts. Still late (past the cap): raise `--cast-lead`, for example to 0.08. Early: lower it to 0.02 |
-| `--best-camera` ends in a bad spot | Run `./macro.py position` and adjust `--zoom`, `--tilt` and `--turn-time` (1.5 is meant to be half a turn) |
+| It casts with No cast on | Stop and start the macro after ticking it. It's the same for all rods |
+| Casts aren't perfect | Make sure the meter beside your character is in view. It corrects its own timing over a few casts. Still late (past the cap): raise `--cast-lead`, for example to 0.08. Early: lower it to 0.02 |
+| The camera ends up in a bad spot | Run `./macro.py position` and adjust `--zoom`, `--tilt` and `--turn-time` (1.5 is meant to be half a turn) |
 | Stuck on "waiting for a bite" | A cast didn't register (often the catch popup). Try `--cast-delay 1.5` |
 | Kicked for being AFK | The macro forces a cast if it sends no input for 45s (`--afk-guard`). If it still happens, run with `--record` and share the `events.log` |
 | Shake opens menus | Increase `--shake-start` or `--shake-every` |
@@ -249,6 +250,8 @@ The macro reads the screen, so keep the Roblox window visible on a monitor.
 | `rodreader.py` | Reads your equipped rod from the game's hotbar |
 | `wiki.py` | Downloads rod pictures, stats and enchant colors for the GUI |
 | `wiki_data/`, `configs/` | Created by the GUI: downloaded data and your config files |
+| `steering.py` | Steers the reel bar by holding and letting go |
+| `camera.py` | Works out how far to tilt the camera |
 | `lullaby.py` | Reads the Lullaby's metronome and plans the clicks |
 | `harpoons.py` | Finds the Halibut Harpoon's circles |
 | `skins.py`, `skins.json` | Reel colors of recolored rods |

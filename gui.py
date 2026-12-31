@@ -43,6 +43,12 @@ ONLY_FOR = {"pinion_lead": "Pinion's Aria", "pinion_gain": "Pinion's Aria",
             "pinion_accel": "Pinion's Aria", "bell_level": "Jinglestar Rod",
             "no_harpoons": "Halibut Harpoon",
             "lullaby_lag": "Lullaby", "lullaby_accel": "Lullaby"}
+# What the numbers mean, for options that aren't in seconds or degrees.
+UNITS = {"zoom": "scroll steps", "gain": "×", "pinion_gain": "×",
+         "fish_tolerance": "0-255", "bell_level": "loudness",
+         "pinion_accel": "widths/s²", "lullaby_accel": "widths/s²"}
+# Options that are the same for every rod, so auto-detecting another rod doesn't change them.
+SHARED = {"no_cast"}
 HIDDEN = {"help", "command", "name", "mute", "source", "seconds", "jingle", "pinion",
           "auto_area", "record", "rod", "sensitivity", "scroll_speed", "window_size",
           "close_roblox"}
@@ -322,6 +328,9 @@ class Config:
         self.data = {"selected": "", "rods": {}}
         if self.path.exists():
             self.data |= json.loads(self.path.read_text())
+        if "all_rods" not in self.data:  # these used to be saved for each rod
+            self.data["all_rods"] = {k: v for rod in self.data["rods"].values()
+                                     for k, v in rod.get("options", {}).items() if k in SHARED}
 
     def save(self):
         CONFIGS.mkdir(exist_ok=True)
@@ -338,6 +347,12 @@ class Config:
             rod[key] = value
         else:
             rod.pop(key, None)
+        self.save()
+
+    def share(self, key, value):
+        """Change an option that's the same for every rod."""
+        shared = {k: v for k, v in self.data.get("all_rods", {}).items() if k != key}
+        self.data["all_rods"] = shared | ({key: value} if value is not None else {})
         self.save()
 
     def add(self, names):
@@ -933,7 +948,7 @@ class Window(QMainWindow):
 
     def build_editor(self):
         self.editor = QScrollArea(widgetResizable=True)
-        self.editor.setFixedWidth(360)
+        self.editor.setFixedWidth(400)
         self.editor.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         inner = QWidget(objectName="inner")
         self.editor.setWidget(inner)
@@ -969,6 +984,7 @@ class Window(QMainWindow):
             self.groups.append((head, form, [a.dest for a in acts]))
             for a in acts:
                 text = a.dest.replace("_", " ").capitalize()
+                unit = UNITS.get(a.dest) or {"SEC": "seconds", "DEG": "degrees"}.get(a.metavar)
                 if a.nargs == 0:
                     w = Check(text)
                     w.toggled.connect(lambda on, d=a.dest: self.set_option(d, on))
@@ -983,7 +999,7 @@ class Window(QMainWindow):
                         v.setLocale(QLocale.c())
                         w.setValidator(v)
                     w.textChanged.connect(lambda _, d=a.dest: self.set_number(d))
-                    form.addRow(text, w)
+                    form.addRow(f"{text} ({unit})" if unit else text, w)
                 w.setToolTip(a.help)
                 self.fields[a.dest] = (a, w)
             box.addLayout(form)
@@ -1139,7 +1155,9 @@ class Window(QMainWindow):
 
     def values(self):
         """The options changed for this rod."""
-        return self.config.rod(self.rod).get("options", {})
+        shared = {k: v for k, v in self.config.data.get("all_rods", {}).items() if k in SHARED}
+        own = self.config.rod(self.rod).get("options", {})
+        return {k: v for k, v in own.items() if k not in SHARED} | shared
 
     def fill_editor(self):
         self.filling = True
@@ -1189,6 +1207,11 @@ class Window(QMainWindow):
 
     def set_option(self, dest, value):
         if self.filling or not self.rod:
+            return
+        if self.proc:
+            self.say("Saved. Stop and start the macro to use it.")
+        if dest in SHARED:
+            self.config.share(dest, value or None)
             return
         opts = dict(self.config.rod(self.rod).get("options", {}))
         if value is None or value == self.fields[dest][0].default:

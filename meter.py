@@ -34,6 +34,7 @@ def find_meters(arr, height):
     before = np.maximum.accumulate(np.where(white, -1, n), axis=1)[row, x]
     after = np.minimum.accumulate(np.where(white, len(n), n)[:, ::-1], axis=1)[:, ::-1][row, x]
     width = after - before - 1
+    all_x, all_top, all_width = x, top, width
     ok = ((width >= 2) & (width <= 0.045 * height) & (x == (before + after) // 2)
           & (bottom - top >= 0.8 * width))
     found = []
@@ -63,20 +64,11 @@ def find_meters(arr, height):
                 continue
             best = cap  # the lowest one that fits
         if best is not None:
+            # your name or a speech bubble can cut the fill into pieces: the highest one counts
+            piece = (abs(all_x - x) <= 1) & (all_top >= best - 2) & (all_top < t) & (abs(all_width - width) <= 1 + width // 4)
+            t = min([t, *all_top[piece].tolist()])
             found.append(((left + right) / 2, low_end, best, width, max(best, t)))
     return found
-
-
-def meter_clutter(arr, height):
-    """How hard the meter would be to read in front of this: bright, white or green things beside
-    the character, where the meter shows up. Lower is better."""
-    a = arr[::4, ::4].astype(np.int16)
-    x = abs(np.arange(a.shape[1]) - a.shape[1] / 2) * 4 / height
-    a = a[round(0.1 * len(a)):round(0.85 * len(a)), (x > 0.1) & (x < 0.36)]
-    low, high, g = a.min(axis=2), a.max(axis=2), a[..., 1]
-    white = (low > 150) & (high - low < 45)
-    green = (g > 60) & (g - a[..., 0] > 18) & (g - a[..., 2] > 25)
-    return float(high.mean() / 255 + 3 * white.mean() + green.mean())
 
 
 class CastMeter:

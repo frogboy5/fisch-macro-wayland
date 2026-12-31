@@ -296,6 +296,8 @@ class Pilot:
         delay = now - looked + self.lag
         a = self.accel if down else -self.accel
         x, v = x + v * delay + a * delay * delay / 2, v + a * delay
+        if x < half and v < 0 or x > 1 - half and v > 0:
+            v = 0.0  # already against the end: without this, pressing later looks just as good as now
         held, press = self.choices(down)
         n = held.shape[1]
         at = now + self.lag + self.STEP * np.arange(n)

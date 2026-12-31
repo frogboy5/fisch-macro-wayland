@@ -207,3 +207,235 @@ class Skin:
         score[:4] = score[-4:] = -99  # nor do the ends of the track
         i = int(np.argmax(score))
         return i + 0.5 if score[i] > least else None
+
+
+class Sunshot:
+    """Apollo's Sunshot. The track is see-through, so its colors depend on what's behind it. The
+    bar is solid brown and the fish line darkens what it covers, so this goes by those.
+    Measured in the game."""
+    EDGE = 66  # how red the bar is at its ends; it's lighter in the middle
+    TALL = 0.052  # height of the bar, in track widths
+
+    def __init__(self, data=None):
+        self.reset()
+
+    def reset(self):
+        self.row = self.width = self.last = self.fish = None
+        self.at = 0.0
+
+    @staticmethod
+    def brown(a, low, high):
+        r, g, b = a[..., 0], a[..., 1], a[..., 2]
+        return (abs(g - 0.62 * r) < 7) & (abs(b - 0.51 * r) < 8) & (r > low) & (r < high)
+
+    @staticmethod
+    def longest(line, gap):
+        """The longest run of True, stepping over holes up to gap long (arrows, the fish line)."""
+        on = np.flatnonzero(line)
+        if not len(on):
+            return None
+        cuts = np.flatnonzero(np.diff(on) > gap + 1)
+        first, last = on[np.r_[0, cuts + 1]], on[np.r_[cuts, len(on) - 1]]
+        i = int(np.argmax(last - first))
+        return int(first[i]), int(last[i])
+
+    def read(self, picture, reeling=False, now=None):
+        """(bar, fish) with bar = (left, right, row), or (None, None)."""
+        now = time.time() if now is None else now
+        a = np.asarray(picture, np.float32)[..., :3]
+        high, wide = a.shape[:2]
+        tall = max(6, round(self.TALL * wide))
+        if high < tall:
+            return None, None
+        known = bool(reeling and self.width and now - self.at < 1.0)
+        mask = self.brown(a, 52, 112)
+        total = np.r_[0, np.cumsum(mask.sum(axis=1))]
+        rows = total[tall:] - total[:-tall]
+        top = int(np.argmax(rows))
+        inside = mask[top + tall // 8:top + tall - tall // 8]
+        run = self.longest(inside.mean(axis=0) > 0.6, round(0.05 * wide))
+        if run and run[1] - run[0] > (1.1 * self.width if known else 0.5 * wide):
+            # The track looks brown too, like at sunset. The bar is a bit taller than the track.
+            thin = max(2, tall // 12)
+            strips = [mask[y:y + thin].mean(axis=0) > 0.4 for y in (top + 2, top + tall - 2 - thin)]
+            run = self.longest(strips[0] & strips[1], round(0.05 * wide)) or run
+        if run and self.solid(a, mask, run, top, tall, wide):
+            self.row, self.width, self.last, self.at = top, run[1] - run[0], run, now
+        elif known:
+            # The bar is nearly black while the fish is outside it. If that can't be seen either,
+            # leave it where it was: the fish line shows that the reel is still there.
+            top, run = self.row, self.last
+            dark = self.dark(a[top + tall // 5:top + tall - tall // 5], wide)
+            if dark:
+                run = self.last = dark
+                self.at = now
+        else:
+            return None, None
+        fish = self.find_fish(a, run, top, tall, wide)
+        if fish is None and (not known or self.at != now):
+            return None, None  # every reel has a fish: this is scenery
+        return (run[0], run[1], top + tall // 2), fish
+
+    def dark(self, a, wide):
+        """The bar while the fish is outside it: about as wide as before."""
+        if not len(a):
+            return None
+        red, green = np.median(a[..., 0], axis=0), np.median(a[..., 1], axis=0)
+        run = self.longest((red < 52) & (red - green > 5) & (green < 32), round(0.05 * wide))
+        return run if run and abs(run[1] - run[0] - self.width) < 0.04 * wide else None
+
+    def solid(self, a, mask, run, top, tall, wide):
+        left, right = run
+        if not 0.08 * wide < right - left < 0.75 * wide:
+            return False
+        # brown scenery goes on above and below, the bar doesn't
+        for y in (top - tall // 5, top + tall + tall // 5):
+            if 0 <= y < len(a) and mask[y, left:right].mean() > 0.5:
+                return False
+        n = max(3, (right - left) // 20)
+        rows = slice(top + tall // 4, top + tall - tall // 4)
+        return all(abs(np.median(a[rows, x:x + n, 0]) - self.EDGE) < 14 for x in (left + 2, right - n - 2))
+
+    def find_fish(self, a, run, top, tall, wide):
+        """The line covers whatever is behind it with a dark, slightly see-through brown, and
+        sticks out above and below the bar."""
+        red = a[..., 0]
+        thick = max(3, round(0.0125 * wide))
+        score, parts = np.zeros(wide), 0
+        for low, up in ((-0.24, -0.08), (0.04, 0.13), (0.87, 0.96), (1.08, 1.2)):
+            y0, y1 = max(0, round(top + low * tall)), min(len(a), round(top + up * tall))
+            if y1 <= y0:
+                continue
+            line = np.median(red[y0:y1], axis=0)
+            soft = np.convolve(np.pad(line, thick, "edge"), np.ones(thick - 2) / (thick - 2), "same")
+            here, before, after = soft[thick:-thick], soft[:-2 * thick], soft[2 * thick:]
+            want = 0.32 * (before + after) / 2 + 29  # what the line would look like there
+            change = np.minimum(before, after) - here
+            expect = (before + after) / 2 - want
+            fits = np.clip(change / np.maximum(expect, 8), 0, 1) - np.minimum(abs(here - want) / 25, 1) * 0.5
+            score += np.where(expect > 6, fits, 0)
+            parts += 1
+        score[:thick // 2] = score[-(thick // 2):] = -9
+        for x in run:  # the bar's own outline
+            score[max(0, x - 3):x + 4] -= 0.4
+        i = int(np.argmax(score))
+        return float(i) if parts and score[i] > 0.9 else None
+
+
+class Duskwire:
+    """The Duskwire. Its track is nearly black and so is the right half of the bar, so this goes by
+    the white fish line and by how the bar fades from gray to black. How far the fade is stretched
+    gives the bar's size. Measured from the wiki's picture and checked in the game."""
+    LINE, TALL = 0.0103, 0.081  # the fish line, in track widths
+    TRACK = 0.04  # height of the track; the fish line sticks out equally far above and below
+    WIDTHS = np.arange(0.07, 0.42, 0.01)  # sizes the bar can have, in track widths
+
+    def __init__(self, data):
+        self.fade = np.asarray(data["fade"], np.float32)  # [place in the bar (0 to 1), brightness]
+        self.shapes = {}
+        self.reset()
+
+    def reset(self):
+        self.width = self.row = self.last = None
+        self.sizes = []
+        self.at = 0.0  # when the bar itself was last seen
+
+    def shape(self, w):
+        if w not in self.shapes:
+            self.shapes[w] = np.interp((np.arange(w) + 0.5) / w, *self.fade.T).astype(np.float32)
+        return self.shapes[w]
+
+    def lines(self, a, wide):
+        """Upright white lines with dark on both sides: [(x, row, height)]."""
+        side = max(3, round(1.3 * self.LINE * wide))
+        white, dark = a.min(axis=2) > 185, a.max(axis=2) < 135
+        left, right = np.zeros_like(dark), np.zeros_like(dark)
+        left[:, side:], right[:, :-side] = dark[:, :-side], dark[:, side:]
+        both = white & left & right
+        out = []
+        for x in np.flatnonzero(both.sum(axis=0) > 0.45 * self.TRACK * wide):
+            on = np.flatnonzero(both[:, x])
+            # the note in the bar can hide a part of the line's sides
+            for part in np.split(on, np.flatnonzero(np.diff(on) > 0.026 * wide) + 1):
+                tall = part[-1] - part[0] + 1
+                if (0.75 * self.TRACK * wide < tall < 1.2 * self.TALL * wide and len(part) > 0.5 * tall
+                        and white[part[0]:part[-1] + 1, x].mean() > 0.9):
+                    out.append((int(x), int(part[0] + part[-1]) // 2, int(tall)))
+        return out
+
+    def find_fish(self, a, wide, known):
+        """(x, row) of the fish line, or None."""
+        found = self.lines(a, wide)
+        if known:  # the reel slides in and out, so it can also be on another row
+            found = [f for f in found if abs(f[1] - self.row) < 0.03 * wide] or found
+        if not found:
+            return None
+        best = max(found, key=lambda f: f[2])
+        near = [f for f in found if abs(f[0] - best[0]) <= 1.5 * self.LINE * wide]
+        if max(f[0] for f in near) - min(f[0] for f in near) > 2 * self.LINE * wide:
+            return None  # too thick
+        return float(np.mean([f[0] for f in near])), int(np.median([f[1] for f in near]))
+
+    def find_bar(self, a, row, fish, wide):
+        """(left, width) of the bar, or None."""
+        half = max(2, round(0.35 * self.TRACK * wide))
+        band = a[max(0, row - half):row + half + 1].max(axis=2)
+        line = np.percentile(band, 25, axis=0).astype(np.float32)  # skips the note
+        if np.median(line) > 90:
+            return None  # the track is dark, even with snow behind it
+        # The track is see-through: it looks like what's just above and below it, but darker
+        out, thick = round(0.032 * wide), max(1, round(0.006 * wide))
+        strips = [a[max(0, y):max(0, y) + thick].max(axis=2).mean(axis=0)
+                  for y in (row - out - thick, row + out) if y < len(a)]
+        behind = np.mean(strips, axis=0) + 1
+        track = behind * min(1.0, float(np.median(line / behind)))
+        use = np.ones(wide, np.float32)
+        if fish is not None:
+            reach = round(1.1 * self.LINE * wide)
+            use[max(0, round(fish) - reach):round(fish) + reach + 1] = 0
+        away = np.minimum(abs(line - track), CAP) * use
+        total, count = np.r_[0, np.cumsum(away)], np.r_[0, np.cumsum(use)]
+        widths = [self.width] if self.width else sorted({round(w * wide) for w in self.WIDTHS})
+        best = None
+        for w in widths:
+            rows = np.lib.stride_tricks.sliding_window_view(line, w)
+            used = np.lib.stride_tricks.sliding_window_view(use, w)
+            before = total[w:] - total[:-w]
+            for bright in (1.0, 0.7, 1.4):  # it may dim or light up
+                miss = (np.minimum(abs(rows - bright * self.shape(w)), CAP) * used).sum(axis=1)
+                gain = before - miss
+                i = int(np.argmax(gain))
+                if best is None or gain[i] > best[0]:
+                    best = float(gain[i]), i, w, float(before[i]), float(miss[i] / max(1, count[i + w] - count[i]))
+        gain, left, w, before, miss = best
+        return (left, w) if gain > 0.55 * before and gain > 3 * w and miss < 9 else None
+
+    def read(self, picture, reeling=False, now=None):
+        """(bar, fish) with bar = (left, right, row), or (None, None)."""
+        now = time.time() if now is None else now
+        a = np.asarray(picture)[..., :3]
+        wide = a.shape[1]
+        known = bool(reeling and self.last)
+        fish = self.find_fish(a, wide, known)
+        if fish is None and not known:
+            return None, None  # every reel has a fish: this is scenery
+        x, row = fish or (None, self.row)
+        bar = self.find_bar(a, row, x, wide)
+        if known and not bar and abs(row - self.row) >= 0.03 * wide:
+            x, row, fish = None, self.row, None  # that wasn't the fish
+        if not known:
+            # a reel starts with the fish and the bar in the middle
+            if not bar or abs(x / wide - 0.5) > 0.12 or abs((bar[0] + bar[1] / 2) / wide - 0.5) > 0.15:
+                return None, None
+        if bar:
+            self.last, self.at = bar, now
+            if not self.width:  # the size stays the same during a reel
+                self.sizes.append(bar[1])
+                if len(self.sizes) >= 9:
+                    self.width = int(np.median(self.sizes))
+        elif fish is None or now - self.at > 2.5:
+            return None, None
+        # if only the fish can be seen, the reel is still there: leave the bar where it was
+        self.row = row
+        left, w = self.last
+        return (left, left + w - 1, row), x
