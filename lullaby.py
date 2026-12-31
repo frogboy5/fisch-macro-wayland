@@ -1,11 +1,16 @@
 """Lullaby: a pendulum swings over an arc above the reel. Clicking while it's over a colored part is
 a hit, clicking anywhere else is a miss (-5% progress). Letting go is always free. So the bar is
-steered by pressing only on the colored parts, then holding on and choosing when to let go.
+steered by pressing only on the colored parts, then holding on and choosing when to let go, with
+enough room left on both sides in case the fish darts off.
 
 The colored parts light up exactly while a click counts, and the pattern repeats every swing. This
 reads the lights, learns the rhythm, and presses only if the light is on now and will still be on
 when the click arrives."""
+import math
+
 import numpy as np
+
+from steering import Planner
 
 ANGLES = np.radians(np.arange(3, 178.0))
 RING = (0.179, 0.193, 0.204)  # the black arc: distance from its middle, in track widths
@@ -230,9 +235,11 @@ class Pilot:
     """Decides when to press and let go."""
     AHEAD, STEP = 1.3, 0.03  # how far it plans
     SAFE = 0.035  # the light has to be on this long before and after a press
+    EARLY = 0.07  # plan as if every light goes out this much sooner
 
     def __init__(self, accel, lag, log=lambda msg: None):
-        self.accel, self.lag, self.log = accel, lag, log
+        self.log = log
+        self.sense = Planner(accel, lag)  # knows how the bar and the fish move
         self.reader, self.metronome = Reader(), Metronome()
         self.plans = {}
         self.clicks = 0
@@ -242,8 +249,8 @@ class Pilot:
         self.reader.reset()
         self.metronome.reset()
         self.fish = None
-        self.past = []
-        self.changed = 0.0
+        self.sense.reset()
+        self.down = False
         self.used = False  # already clicked on the part that's lit now
         self.lit_now = None
 
@@ -259,15 +266,13 @@ class Pilot:
         if not self.lit_now:
             self.used = False
         self.bar = (left / self.size, right / self.size)
-        self.past.append((when, (left + right) / 2 / self.size))
-        self.past = [p for p in self.past if when - p[0] < 0.14]
+        self.follow(when)
         return left, right, round(self.reader.place[1])
 
-    def speed(self):
-        if len(self.past) < 3 or self.past[-1][0] - self.past[0][0] < 0.03:
-            return 0.0
-        t, x = np.array(self.past).T
-        return float(np.clip(np.polyfit(t - t[-1], x, 1)[0], -2.5, 2.5))
+    def follow(self, when):
+        """Keep track of how fast the bar and the fish move."""
+        size = self.size
+        self.sense.see((self.bar[0] * size, self.bar[1] * size), self.fish, size, when, self.down)
 
     def choices(self, down):
         """Every way to press and let go up to three times in the time ahead."""
@@ -290,34 +295,46 @@ class Pilot:
 
     def steer(self, down, now, looked):
         """True to hold, False to let go."""
-        half = (self.bar[1] - self.bar[0]) / 2
-        x, v = self.past[-1][1], self.speed()
-        fish = 0.5 if self.fish is None else self.fish / self.size
-        delay = now - looked + self.lag
-        a = self.accel if down else -self.accel
+        sense = self.sense
+        half, accel, lag = sense.half, sense.accel, sense.lag
+        x, v = sense.past[-1][1], sense.v
+        delay = max(0.0, now - looked) + lag
+        a = accel if down else -accel
         x, v = x + v * delay + a * delay * delay / 2, v + a * delay
         if x < half and v < 0 or x > 1 - half and v > 0:
             v = 0.0  # already against the end: without this, pressing later looks just as good as now
         held, press = self.choices(down)
         n = held.shape[1]
-        at = now + self.lag + self.STEP * np.arange(n)
+        at = now + lag + self.STEP * np.arange(n)
         ok = np.ones(n, bool)
         for shift in (-self.SAFE, 0, self.SAFE):
             ok &= self.metronome.when_lit(at + shift)
+        # don't count on the last moment of a light: one look too late and it's dark for a while
+        ok[2:] &= self.metronome.when_lit(at + self.SAFE + self.EARLY)[2:]
         if not self.lit_now:
             ok[0] = False  # what's on screen has the last word
         allowed = ~(press & ~ok).any(axis=1)
         held, press = held[allowed], press[allowed]
         x, v = np.full(len(held), np.clip(x, half, 1 - half)), np.full(len(held), v)
         cost = np.zeros(len(held))
+        seen, fish = sense.fishes[-1] if sense.fishes else (looked, 0.5)
+        dart = min(sense.DART[1], max(sense.DART[0], 1.1 * sense.fastest))
         for k in range(n):
-            v = v + np.where(held[:, k], self.accel, -self.accel) * self.STEP
+            v = v + np.where(held[:, k], accel, -accel) * self.STEP
             x = x + v * self.STEP
             wall = (x < half) | (x > 1 - half)
             v = np.where(wall, 0, v)
             x = x.clip(half, 1 - half)
-            off = abs(x - fish)
-            cost += np.maximum(0, off - 0.72 * half) * 12 + (off > half) * 1.0 + off * 0.3
+            # where the fish will be: every move of it starts fast and gets slower
+            spot = fish + sense.v_fish * sense.CALM * (1 - math.exp(-(at[k] + self.STEP - seen) / sense.CALM))
+            off = x - min(1.0, max(0.0, spot))
+            cost += np.maximum(0, abs(off) - 0.72 * half) * 12 + (abs(off) > 0.97 * half) * 1.0 + abs(off) * 0.1
+            # room on both sides, in case it darts off
+            for way in (1, -1):
+                rush = np.maximum(0, dart - way * v)
+                room = half + way * off - rush * (sense.REACT + rush / (2 * accel))
+                room = np.maximum(room, 0.5 * half + way * (x - 0.5) + half - 0.5)
+                cost += 0.15 * np.maximum(0, 0.5 - room / half) ** 2
         # one press on each colored part is worth +1-2% progress, more on the same one does nothing
         starts = np.r_[True, ~ok[:-1]] & ok
         part = np.cumsum(starts) * ok
@@ -329,10 +346,11 @@ class Pilot:
         best = int(cost.argmin())
         hold = bool(held[best, 0])
         if hold != down:
-            if now - self.changed < 0.045:
+            if now - sense.changed < 0.045:
                 return down  # quicker clicks than this can get lost
-            self.changed = now
+            sense.changed = now
             if hold:
                 self.clicks += 1
                 self.used = True
+        self.down = hold
         return hold

@@ -42,6 +42,7 @@ def off(a, b):
 
 class Skin:
     """Reads one rod's reel. All positions are in pixels of the picture it's given."""
+    LONG = 2.5  # the bar can be hard to see for this many seconds before the reel counts as over
 
     def __init__(self, data):
         self.track = stretch(data["track"], COLS)
@@ -166,12 +167,13 @@ class Skin:
                 return None, None  # every reel has a fish: this is scenery
             self.width, self.row, self.last, self.at = w, top, left, now
         else:
-            if not known or now - self.at > 2.5:
+            if not known or now - self.at > self.LONG:
                 return None, None
             # The bar changes color while the fish is outside it: look for its size instead, or
             # leave it where it last was. The fish line shows that the reel is still there.
             top, w = self.row, self.width
             seen, edges = self.shrink(picture, top, tall), self.edges(picture, top, tall)
+            self.picture = picture
             left = self.moved(seen, w)
             if left is None:
                 if now - self.at > 0.7:
@@ -207,6 +209,153 @@ class Skin:
         score[:4] = score[-4:] = -99  # nor do the ends of the track
         i = int(np.argmax(score))
         return i + 0.5 if score[i] > least else None
+
+
+class Faint(Skin):
+    """For rods whose bar turns see-through while the fish is outside it. Its size is known by then,
+    if the usual way doesn't find it this looks for two upright edges that far apart."""
+    LONG = 6.0
+
+    def moved(self, seen, w):
+        usual = super().moved(seen, w)
+        if usual is not None:
+            return usual
+        level = seen.max(axis=2).mean(axis=1)
+        step = abs(np.diff(level, prepend=level[:1]))
+        step = np.maximum(step, np.r_[step[1:], 0])
+        both = np.minimum(step[:-w], step[w:])
+        # it can't have jumped far since the last look
+        both = both - 0.3 * abs(np.arange(len(both)) - self.last)
+        i = int(np.argmax(both))
+        return i if both[i] > 3 else None
+
+
+class Noiseform(Faint):
+    """The Noiseform. Its track has a thin light border, which turns dark where the bar is."""
+    BORDER, OUT = 0.0215, 0.032  # how far from the middle the border is, and the fish line sticks out
+
+    def rows(self, height, reach):
+        """Brightness of the rows around this height, above and below the middle of the reel."""
+        wide = self.picture.width
+        mid = self.row + 0.5 * self.data["tall"] * wide
+        a = np.asarray(self.picture, np.float32)[..., :3].max(axis=2)
+        for side in (-1, 1):
+            y = round(mid + side * height * wide)
+            yield a[max(0, y - reach):max(0, y + reach + 1)]
+
+    def moved(self, seen, w):
+        wide = self.picture.width
+        n, end = max(2, round(0.004 * wide)), round(0.04 * wide)
+        dark = np.zeros(wide, np.float32)
+        for rows in self.rows(self.BORDER, 3 * n):
+            if len(rows) < 6 * n + 1:
+                return None
+            light = rows[n:-n] - (rows[:-2 * n] + rows[2 * n:]) / 2
+            # the bar can't be at both ends of the track, so the border shows its exact row there
+            y = int(np.maximum(light[:, 4:end].mean(axis=1), light[:, -end:-4].mean(axis=1)).argmax())
+            dark -= np.clip(light[y], -30, 30)
+        size = round(w * wide / COLS)
+        total = np.r_[0, np.cumsum(dark)]
+        inside = (total[size:] - total[:-size]) / size
+        outside = (total[-1] - inside * size) / (wide - size)
+        sure = inside - outside
+        # the pattern behind it hides the border in places, and it can't have jumped far
+        i = int(np.argmax(sure - 0.4 * COLS / wide * abs(np.arange(len(sure)) - self.last * wide / COLS)))
+        return round(i * COLS / wide) if sure[i] > 8 else None
+
+    def find_fish(self, seen, edges, left, w, sure, least=6):
+        """A dark line that sticks out above and below, in front of the glow around the bar."""
+        wide, n = self.picture.width, round(0.013 * self.picture.width)
+        score = np.zeros(wide, np.float32)
+        for rows in self.rows(self.OUT, max(1, round(0.003 * wide))):
+            line = np.convolve(np.median(rows, axis=0), np.ones(3) / 3, "same")
+            pad = np.pad(line, n, "edge")
+            score += np.clip(np.minimum(pad[:-2 * n], pad[2 * n:]) - line, 0, 40)
+        spot = np.arange(wide)
+        if self.fish_at is not None:
+            score -= 160 * abs(spot / wide - self.fish_at)
+        score[:n], score[-n:] = -99, -99
+        i = int(np.argmax(score))
+        if score[i] < 12:
+            # it's still there somewhere, or there would be no reel
+            return None if self.fish_at is None else self.fish_at * COLS
+        self.fish_at = i / wide
+        return i / wide * COLS
+
+    def reset(self):
+        super().reset()
+        self.fish_at = None
+
+    def read(self, picture, reeling=False, now=None):
+        self.picture = picture
+        if not reeling:
+            self.fish_at = None
+        if self.row is None:
+            tall = self.data["tall"] * picture.width
+            self.row = round((picture.height - tall) / 2)
+            bar, fish = super().read(picture, reeling, now)
+            if bar is None:
+                self.row = None
+                return bar, fish
+            # now that the row is known
+            fish = self.find_fish(None, None, 0, 0, True)
+            return bar, None if fish is None else fish * picture.width / COLS
+        return super().read(picture, reeling, now)
+
+
+class Stellarwave(Skin):
+    """The Stellarwave Melody. Star signs lie on top of the reel at the start, so once the bar's size
+    is known a worse match is good enough, and the fish can't have gone far since the last look."""
+    LONG = 4.0
+    OUT = 0.0375  # the fish line sticks out this far from the middle
+
+    def reset(self):
+        super().reset()
+        self.fish_at = None
+
+    def edges(self, picture, top, tall):
+        """Just above and below the bar, at a few heights: the signs make its exact row hard to see."""
+        a = np.asarray(picture, np.float32)[..., :3]
+        mid, wide = top + tall / 2, picture.width
+        out = []
+        for shift in np.arange(-0.008, 0.0081, 0.002):
+            strips = []
+            for side in (-1, 1):
+                y = round(mid + (shift + side * self.OUT) * wide)
+                rows = a[max(0, y - 1):y + 2]
+                strips.append(rows.mean(axis=0) if len(rows) else np.zeros((wide, 3), np.float32))
+            both = np.stack(strips, axis=1)[:wide // COLS * COLS] if wide % COLS == 0 else np.stack(
+                [np.stack([np.interp((np.arange(COLS) + 0.5) * wide / COLS, np.arange(wide) + 0.5, q[:, c])
+                           for c in range(3)], axis=1) for q in strips], axis=1)
+            out.append(both.reshape(COLS, -1, 2, 3).mean(axis=1))
+        return np.stack(out)
+
+    def sure(self, hit, known):
+        return super().sure(hit, known) or bool(known and hit[0] < 37 and hit[1] > 0.25 * self.gap)
+
+    def find_fish(self, seen, edges, left, w, sure, least=6):
+        # the signs aren't as tall as the line: only go by what sticks out above and below the bar
+        best = None
+        for level in edges:
+            far = off(level, self.ends)
+            pad = np.pad(far, 5, "edge")
+            line = np.convolve(np.clip(np.minimum(pad[:-10], pad[10:]) - far, -20, 40), np.ones(LINE) / LINE, "same")
+            if best is None or line.max() > best.max():
+                best = line
+        score = best
+        middle = COLS // 2 if self.fish_at is None else self.fish_at
+        score -= 0.5 * abs(np.arange(len(score)) - middle)
+        score[:3] = score[-3:] = -99
+        i = int(np.argmax(score))
+        if score[i] > 5:
+            self.fish_at = i
+            return i + 0.5
+        if self.fish_at is None:
+            self.fish_at = COLS // 2  # a reel starts with the fish in the middle
+        return self.fish_at + 0.5 if sure else None
+
+
+SPECIAL = {"Oppressor": Faint, "Noiseform": Noiseform, "Stellarwave Melody": Stellarwave}
 
 
 class Sunshot:

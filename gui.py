@@ -12,7 +12,7 @@ from pathlib import Path
 
 from PIL import Image
 from PySide6.QtCore import (QAbstractListModel, QLocale, QModelIndex, QPointF, QProcess, QRectF,
-                            QSize, QSortFilterProxyModel, Qt, QTimer, QUrl, Signal)
+                            QSize, QSocketNotifier, QSortFilterProxyModel, Qt, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QBrush, QColor, QDesktopServices, QDoubleValidator, QFont, QFontDatabase, QFontMetricsF, QIcon,
                            QImage, QIntValidator, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen,
                            QPixmap, QShortcut, QTransform)
@@ -22,7 +22,9 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QPushButton, QScrollArea, QSlider, QStyle, QStyledItemDelegate,
                                QStyleOptionButton, QVBoxLayout, QWidget)
 
+import hotkey
 import macro
+import minigames
 import rodreader
 import skins
 import wiki
@@ -42,19 +44,26 @@ ROD_MODES = {"Pinion's Aria": "--pinion", "Jinglestar Rod": "--jingle"}
 ONLY_FOR = {"pinion_lead": "Pinion's Aria", "pinion_gain": "Pinion's Aria",
             "pinion_accel": "Pinion's Aria", "bell_level": "Jinglestar Rod",
             "no_harpoons": "Halibut Harpoon",
-            "lullaby_lag": "Lullaby", "lullaby_accel": "Lullaby"}
+            "lullaby_lag": "Lullaby", "lullaby_accel": "Lullaby",
+            "requiem_gap": "Requiem", "no_minigame": minigames.RODS, "special_key": minigames.KEYS}
 # What the numbers mean, for options that aren't in seconds or degrees.
 UNITS = {"zoom": "scroll steps", "gain": "×", "pinion_gain": "×",
          "fish_tolerance": "0-255", "bell_level": "loudness",
          "pinion_accel": "widths/s²", "lullaby_accel": "widths/s²"}
 # Options that are the same for every rod, so auto-detecting another rod doesn't change them.
-SHARED = {"no_cast"}
+SHARED = {"no_cast", "special_key"}
 HIDDEN = {"help", "command", "name", "mute", "source", "seconds", "jingle", "pinion",
           "auto_area", "record", "rod", "sensitivity", "scroll_speed", "window_size",
           "close_roblox"}
 
 RED, TEXT, DIM, GOLD = "#ff5a5a", "#f2f2f5", "#9a9aa8", "#ffd76a"
 DEFAULT_COLORS = {"accent": "#90eeb4", "background": "#08080d"}
+
+
+def fits(option, rod):
+    """Does this option do something for this rod?"""
+    only = ONLY_FOR.get(option, rod)
+    return only == rod if isinstance(only, str) else rod in only
 
 
 def load_settings():
@@ -671,6 +680,16 @@ class Settings(QDialog):
         self.finished.connect(lambda: self.later.isActive() and self.save_window())
 
         page.addWidget(win.label("Desktop", "head"))
+        self.key = QComboBox()
+        self.key.addItem("None", "")
+        for key in hotkey.KEYS:
+            self.key.addItem(key, key)
+        self.key.setCurrentIndex(max(0, self.key.findData(win.wanted_key())))
+        self.key.setToolTip("Starts and stops the macro, also while the game is in front.")
+        self.key.activated.connect(lambda: win.set_key(self.key.currentData()))
+        form = QFormLayout()
+        form.addRow("Start/stop key", self.key)
+        page.addLayout(form)
         self.sway = Check("Sway only features")
         self.sway.setToolTip("Adds the Isolate current button at the top right. "
                              "Turning this off turns isolate off too.")
@@ -777,8 +796,14 @@ class Window(QMainWindow):
         self.timer = QTimer(self, interval=3000)
         self.timer.timeout.connect(self.read_rod)
         self.timer.timeout.connect(self.show_isolate)
+        self.timer.timeout.connect(self.keep_key)
         self.timer.start()
         self.show_isolate()
+        self.hotkey = hotkey.Hotkey()
+        self.pressed = hotkey.listen()
+        self.heard = QSocketNotifier(self.pressed[0].fileno(), QSocketNotifier.Type.Read, self)
+        self.heard.activated.connect(self.key_pressed)
+        self.set_key(self.wanted_key(), save=False)
         self.progress.connect(self.show_progress)
         self.downloaded.connect(self.download_done)
         if self.wiki.load():
@@ -989,6 +1014,11 @@ class Window(QMainWindow):
                     w = Check(text)
                     w.toggled.connect(lambda on, d=a.dest: self.set_option(d, on))
                     form.addRow(w)
+                elif a.choices:
+                    w = QComboBox()
+                    w.addItems(a.choices)
+                    w.currentTextChanged.connect(lambda value, d=a.dest: self.set_option(d, value))
+                    form.addRow(text, w)
                 else:
                     w = QLineEdit(placeholderText="auto" if a.default is None else str(a.default))
                     if a.type is int:
@@ -1164,7 +1194,7 @@ class Window(QMainWindow):
         saved, values = self.config.rod(self.rod), self.values()
         self.rod_name.setText(f"[{self.rod}]")
         for head, form, dests in self.groups:
-            shown = [ONLY_FOR.get(d, self.rod) == self.rod for d in dests]
+            shown = [fits(d, self.rod) for d in dests]
             head.setVisible(any(shown))
             for d, on in zip(dests, shown):
                 form.setRowVisible(self.fields[d][1], on)
@@ -1172,6 +1202,8 @@ class Window(QMainWindow):
         for dest, (a, w) in self.fields.items():
             if a.nargs == 0:
                 w.setChecked(bool(values.get(dest, a.default)))
+            elif a.choices:
+                w.setCurrentText(values.get(dest, a.default))
             else:
                 w.setText(str(values[dest]) if dest in values else "")
         self.reset.setEnabled(bool(saved.get("options")))
@@ -1232,6 +1264,36 @@ class Window(QMainWindow):
         self.config.change(self.rod, "options", None)
         self.fill_editor()
         self.changed()
+
+    # ---- the start/stop key
+
+    def wanted_key(self):
+        return load_settings().get("hotkey", hotkey.USUAL)
+
+    def set_key(self, key, save=True):
+        if save:
+            save_settings(hotkey=key)
+        problem = self.hotkey.set(key)
+        self.running(self.proc is not None)
+        if problem and (save or os.environ.get("SWAYSOCK")):
+            self.say(problem)
+        elif save:
+            self.say(f"{key} now starts and stops the macro." if key else "No start/stop key.")
+
+    def keep_key(self):
+        """On other desktops the key can only be set once the game window is open."""
+        desktop = os.environ.get("SWAYSOCK") or os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+        if not desktop and macro.window_open() != bool(self.hotkey.key):
+            self.hotkey.clear()
+            self.set_key(self.wanted_key(), save=False)
+
+    def key_pressed(self):
+        try:
+            presses = self.pressed[0].recv(64)
+        except BlockingIOError:
+            return
+        if signal.SIGUSR1 in presses:
+            self.toggle()
 
     # ---- isolate: the open game (Sway only), or a new game in its own window
 
@@ -1374,10 +1436,10 @@ class Window(QMainWindow):
 
     def flags(self):
         out = [ROD_MODES[self.rod]] if self.rod in ROD_MODES else []
-        if self.rod in self.skins or self.rod == "Lullaby":
+        if self.rod in self.skins or self.rod in minigames.RODS or self.rod == "Lullaby":
             out += ["--rod", self.rod]
         for dest, value in self.values().items():
-            if dest not in self.fields or ONLY_FOR.get(dest, self.rod) != self.rod:
+            if dest not in self.fields or not fits(dest, self.rod):
                 continue
             a = self.fields[dest][0]
             if a.nargs == 0:
@@ -1412,7 +1474,8 @@ class Window(QMainWindow):
         self.proc.start(sys.executable, ["-u", str(HERE / "macro.py"), *args])
 
     def running(self, on):
-        self.start.setText("Stop" if on else "Start")
+        key = f" ({self.hotkey.key})" if self.hotkey.key else ""
+        self.start.setText(("Stop" if on else "Start") + key)
         self.start.setObjectName("stop" if on else "start")
         self.start.style().polish(self.start)
         self.start.setEnabled(on or bool(self.rod) or self.auto.isChecked())
@@ -1443,6 +1506,7 @@ class Window(QMainWindow):
         self.running(False)
 
     def closeEvent(self, event):
+        self.hotkey.clear()
         if self.proc:
             self.proc.finished.disconnect()
             self.stop()
